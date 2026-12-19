@@ -70,7 +70,7 @@ A 的 GPU 刚算出第 17 个数据块，共 128 B。按这轮计算的路由，
 | 原生 IBGDA，GPU handler | GPU | GPU | GPU | GPU |
 | GPUNetIO Verbs GDAKI | GPU | GPU | GPU 或 CPU 辅助 | 通常 GPU |
 
-这张表能解释一个常见现象。代码里在 CUDA kernel 中调用了 `put`，抓到的网络消息也是 RDMA WRITE，CPU 上却仍有一个忙轮询线程。GPU 可以只负责产生意图，也可以把几乎所有工作做完，仅留下最后一次内存映射 I/O（MMIO）写 给 CPU。要定位线程的责任，检查它在读完整请求还是只读生产者索引。
+这张表能解释一个常见现象。代码里在 CUDA kernel 中调用了 `put`，抓到的网络消息也是 RDMA WRITE，CPU 上却仍有一个忙轮询线程。GPU 可以只负责产生意图，也可以把几乎所有工作做完，仅留下最后一次内存映射 I/O（MMIO）写给 CPU。要定位线程的责任，检查它在读完整请求还是只读生产者索引。
 
 ### 1.3　用 128 B 追地址，用 10 KiB 区分页和包
 
@@ -109,7 +109,7 @@ flowchart TD
     C -->|"provider 读取"| P
 ```
 
-**还没取到 WQE，网卡怎样知道去哪里取它？** 读队列用的是建队时保存的寻址信息，无须先读出 WQE 里的 lkey。以 mlx5 用户 QP 为例，内核 mlx5_ib 驱动把队列缓冲区的页地址数组 PAS、页偏移、队列尺寸和 DBR 地址等放入创建命令。设备有 QP 标识和消费位置就能找到待取描述符。描述符里的 lkey 用于随后访问业务数据。CQ 又有自己的寻址上下文。
+**还没取到 WQE，网卡怎样知道去哪里取它？** 读队列用的是建队时保存的寻址信息，无须先读出 WQE 里的 lkey。以 mlx5 用户 QP 为例，内核 mlx5_ib 驱动把队列缓冲区的页地址数组 PAS、页偏移、队列尺寸和 DBR 地址等放入创建命令。假设门铃已经通知 A 的 HCA 有新工作。用 A 的本地 QPN 选中 QP 后，设备能结合 SQ 的布局和当前消费位置，算出下一个描述符的队列内偏移，再按建队时提供的页信息定位相应的 DMA 地址。这里不要求队列的所有页物理连续。描述符里的 lkey 用于随后访问业务数据。CQ 又有自己的寻址上下文。
 
 下面的队列代码取自 rdma-core v56.0 和 Linux v6.12。第 2.2 节另用 Linux v6.14 说明 MR 注册，两组代码分别解释建队和注册。可核验 [UAR 映射](https://github.com/linux-rdma/rdma-core/blob/v56.0/providers/mlx5/mlx5.c#L2179-L2205)、[用户 QP 地址传递](https://github.com/linux-rdma/rdma-core/blob/v56.0/providers/mlx5/verbs.c#L2650-L2661)、Linux 的 [QP 页地址](https://github.com/torvalds/linux/blob/v6.12/drivers/infiniband/hw/mlx5/qp.c#L990-L1048)、[CQ 页地址](https://github.com/torvalds/linux/blob/v6.12/drivers/infiniband/hw/mlx5/cq.c#L753-L794) 和 [DBR 映射](https://github.com/torvalds/linux/blob/v6.12/drivers/infiniband/hw/mlx5/doorbell.c#L48-L84)。用户态 verbs 的稳态提交通常不需要每条 WR 再陷入内核。
 
@@ -305,6 +305,10 @@ DS 按 16 B 计数。这里 48 B 有效描述占一个 64 B WQEBB，后者是发
 
 把 SQ 看作一段会回绕的数组。生产者有权写某个槽，只说明它预留了空间。设备得知此槽可以执行之前，还需要保证描述符和先前准备好的数据已经能按要求被设备观察到。
 
+**若两个 CPU 线程同时向一个 QP 发送呢？** 设甲刚填完远端地址，源地址还没写，乙已准备好下一条请求。若乙能直接把整段队列交给网卡，网卡就可能读到甲的半条指令。rdma-core v56.0 的普通 mlx5 共享 SQ 路径把这段工作串行化。甲[先拿 SQ 锁](https://github.com/linux-rdma/rdma-core/blob/v56.0/providers/mlx5/qp.c#L804-L833)，填好本批 WQE，调用下方的 `post_send_db`，[返回后才解锁](https://github.com/linux-rdma/rdma-core/blob/v56.0/providers/mlx5/qp.c#L1147-L1156)。乙得等甲交完这批工作才能进来。下文的共享门铃锁另有用途，它保护的是多个写入者可能共用的 MMIO 区域。
+
+共享一个有界环，生产者需要拿到互不重叠且可复用的位置，写完内容，再让消费者看到完整的工作。消费者用完后，生产者才能在下一圈覆写。这条 CPU 路径把多位生产者的填入和通知串行化。第 6.3 节会让多个生产者并行填写，由消费者检查就绪标记。第 7.4 节则让生产者自己确认哪些工作已经连续填好。
+
 以 [post_send_db](https://github.com/linux-rdma/rdma-core/blob/v56.0/providers/mlx5/qp.c#L754-L801) 为例，按事件重写成伪代码如下。
 
 ```text
@@ -319,7 +323,7 @@ udma_to_device_barrier()
 
 - **DBR 是内存记录。** 它保存进度，网卡可按实现用于恢复、核对等。它和每条 WQE 的有效载荷相互独立。发送 DBR 低位会回绕，完整软件状态还有其他计数。
 
-- **门铃是设备事务。** 写 UAR 把「有一批新工作」送给 HCA。门铃可以合并多条 WQE。若靠设备不断扫描所有主存队列，空闲队列也会消耗访存和调度资源。
+- **门铃是设备事务。** 写 UAR 把「有一批新工作」送给 HCA。一次门铃可以通知网卡处理多条 WQE。若靠设备不断扫描所有主存队列，空闲队列也会消耗访存和调度资源。
 
 - **屏障回答谁先被谁看见。** 如果设备先看到门铃，再看到旧的 WQE，可能用上一轮的地址取数。若多个 CPU 共用写合并映射，只在普通内存上解锁，前一个核的 MMIO 写仍可能滞留。provider 依架构处理这些顺序。AArch64 上尤其不能从 C 语句的书写次序直接推断设备观察次序。
 
@@ -459,7 +463,9 @@ flowchart TD
     P["可选的 CPU 用户映射"] -->|"如 GDRCopy"| B
 ```
 
-先沿第 2.2 节的顺序追一次读。HCA 根据 MR 得到设备 DMA 地址，平台把事务路由到 GPU 对外提供的 BAR1 地址窗口，GPU 再把窗口地址映射到显存。NVIDIA 内核 GPU 驱动管理窗口与显存之间的映射。为区分显存、窗口和第 2.3 节的 MR 起点，分别用 `V_GPU`、`W` 和 `V` 表示显存字节位置的集合、BAR1 的地址范围和 MR 的数值起点。
+先沿第 2.2 节的顺序追一次读。HCA 根据 MR 得到设备 DMA 地址，平台把事务路由到 GPU 对外提供的 BAR1 地址窗口，GPU 再把窗口地址映射到显存。NVIDIA 内核 GPU 驱动管理窗口与显存之间的映射。先只追第 17 块的第 65 个字节。若首字节经窗口地址 `w₀` 落到显存位置 `v₀`，这 128 B 又恰好落在同一段线性映射内，那么访问 `w₀ + 64` 就能到达 `v₀ + 64`。注册时要把这段映射保留到相关 DMA 不再使用它为止。
+
+下面把例子推广到多段映射。为区分显存、窗口和第 2.3 节的 MR 起点，分别用 `V_GPU`、`W` 和 `V` 表示显存字节位置的集合、BAR1 的地址范围和 MR 的数值起点。
 
 **沿 HCA 实际访问的方向写映射。** 时刻 `t`，设 `W_t ⊆ W` 是已映射到所讨论显存的有效窗口地址。网卡的访问到达窗口后，GPU 侧按以下关系定位显存字节。
 
@@ -467,7 +473,7 @@ flowchart TD
 f_t: W_t \longrightarrow V_{\mathrm{GPU}},\qquad S_t=f_t(W_t)\subseteq V_{\mathrm{GPU}}.
 ```
 
-例如只看一段没有别名的线性映射，窗口地址 `w_0` 对应显存位置 `v_0`，区间内就有 `f_t(w_0+δ)=v_0+δ`。若本次 128 B 都在这段映射内，HCA 从 `w_0+64` 开始的后半段访问就会抵达 `v_0+64`。反向找窗口地址时，这个例子里的逆映射只定义在已暴露的集合 `S_t` 上。
+上例在这一小段上满足 `f_t(w₀ + δ) = v₀ + δ`。若该段没有别名，就能从显存位置反查对应窗口地址。对于整个窗口，反查只对已暴露的集合 `S_t` 有意义，且一个显存位置可能有多个窗口地址。
 
 举一个小窗口的例子，假设 BAR1 为 256 MiB，显存为 24 GiB。一次只需把通信涉及的区域映射出来，无法把整块显存一一放进这个小窗口。换一批注册区间，`W_t` 和 `S_t` 可以变化，但不能在旧 DMA 仍在使用映射时随意改指向。实际 GPU 的窗口大小可以不同，部分空间还可能由驱动保留或由重叠注册共享。这里不假定全局一一对应。参见 [NVIDIA 对 BAR 大小与占用的说明](https://docs.nvidia.com/cuda/gpudirect-rdma/#displaying-gpu-bar-space)。
 
@@ -484,9 +490,13 @@ HCA 向这些地址发出读写事务，GPU 的接口将其导向显存。**BAR1
 
 ### 5.3　两条注册路线，得到同一类可执行描述
 
-**路线 A，nvidia-peermem。** 在支持 PeerDirect 的内核与 RDMA 栈中，应用或库可以对 GPU 分配走相应的 MR 注册入口。识别到该区间由 NVIDIA 内核 GPU 驱动管理后，由 peer-memory 客户端取得并保持 GPU 页的有效性。随后依具体 PCI 设备做 DMA 映射，将返回的 DMA 地址填入 scatter-gather 条目，交给内核网卡驱动配置翻译条目。看 [nv_mem_get_pages](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/570.124.06/kernel-open/nvidia-peermem/nvidia-peermem.c#L397-L465) 和 [nv_dma_map](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/570.124.06/kernel-open/nvidia-peermem/nvidia-peermem.c#L245-L302)。后者的重要信息是传入了实际的 PCI 设备，输出来自 DMA 映射结果。
+第 2.2 节注册主存时，Linux 能从进程地址找到它管理的页。换成显存，知道这 128 B 属于哪次分配、怎样维持映射的是 GPU 驱动。现在网卡驱动缺的是一份清单，逐段列出**这块 HCA 能用的 DMA 起始地址和长度**。下文的 scatter-gather（SG）表就装着这些信息。两条路线的区别在于 RDMA 栈怎样找到显存的管理者、向它取得这份清单。
 
-**路线 B，DMA-BUF。** 内核 GPU 驱动作为导出者，提供一段内存对象的文件描述符。内核 RDMA 子系统与网卡驱动作为导入端，将对象附着 (attach) 到实际访问的设备并取得 DMA 段。下列调用只表达参数关系，省略了设备能力检查、错误处理、对齐和销毁。
+**路线 A，nvidia-peermem。** `nvidia-peermem` 是 NVIDIA 提供的内核模块，负责把 RDMA 栈的显存请求转交给 GPU 驱动。在支持 PeerDirect 的内核与 RDMA 栈中，应用或库可以对 GPU 分配走相应的 MR 注册入口。识别到该区间由 NVIDIA 内核 GPU 驱动管理后，由 peer-memory 客户端取得并保持 GPU 页的有效性。随后依具体 PCI 设备做 DMA 映射，将返回的 DMA 地址填入 scatter-gather 条目，交给内核网卡驱动配置翻译条目。看 [nv_mem_get_pages](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/570.124.06/kernel-open/nvidia-peermem/nvidia-peermem.c#L397-L465) 和 [nv_dma_map](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/570.124.06/kernel-open/nvidia-peermem/nvidia-peermem.c#L245-L302)。后者的重要信息是传入了实际的 PCI 设备，输出来自 DMA 映射结果。
+
+**路线 B，DMA-BUF。** Linux 提供了跨驱动共享缓冲区的通用接口。应用先让 GPU 驱动把分配包装成一个共享对象，拿到指向它的文件描述符 `fd`。把 `fd` 交给 RDMA 栈就指明了「哪块内存」。导入方还要把对象与 HCA 关联（attach），指明「谁来访问」，再为这项关联取得映射（map），才知道「用哪些 DMA 地址」。这三步都引用原来的显存。参见 [Linux DMA-BUF 导出与导入](https://docs.kernel.org/driver-api/dma-buf.html#basic-operation-and-device-dma-access)。
+
+下列调用只表达参数关系，省略了设备能力检查、错误处理、对齐和销毁。
 
 ```c
 cuMemGetHandleForAddressRange(&fd, gpu_base, export_len,
@@ -560,7 +570,26 @@ sequenceDiagram
 
 ### 6.1　用同一个场景区分几个相似名字
 
-设第 17 个数据块最终送到 B，区别在于程序何时知道这个答案。通信库用 PE（processing element）标识参与者，这里用 B 表示目标 PE。现在比较两类应用。第一类在启动 kernel 之前就知道每个块的地址、长度和目标，只有完成时间未知。第二类要等 GPU 算出路由，才知道该把哪些字节送给谁。
+设 A 处理一批输入，每条输入产生 32 个单精度数，合计 128 B。B 的下一步任务是读取其中一部分结果，逐块计算一个分数。A 和 B 事先约定好接收数组的布局，槽 3 可写。第 17 份结果就是开篇的第 17 个数据块。通信库用 PE（processing element）标识参与者，这里目标 PE 是 B。
+
+一种分工按输入编号预先分派任务，启动 GPU 计算前就知道第 17 块要写 B 的槽 3。另一种分工要根据计算结果选择后续处理者与槽位，运行时才决定这一次恰好也写 B 的槽 3。两次写入的字节和地址可以完全相同，能提前准备的工作却不同。
+
+**这些决定由 GPU 上的谁做？** 在 GPU 上并行执行的函数称为 kernel（核函数）。以一维启动 `route<<<64, 128>>>(...)` 为例，先看程序怎样把 8192 个线程组织起来。
+
+| 层级 | 这次启动包含什么 | 在例子中承担的工作 |
+| --- | --- | --- |
+| grid（网格） | 64 个线程块 | 这一批输入共用一次启动 |
+| block，又称 CTA（cooperative thread array） | 每个 CTA 有 128 个线程 | 一个 CTA 协作处理一份输入，产生一个 128 B 数据块 |
+| warp（线程束） | 每个 CTA 分成 4 个 warp，每个有 32 个线程 | 硬件按 warp 调度指令，线程 0～31 属于第一个 warp |
+| thread（线程）与 lane（束内位置） | 一个 warp 内的 lane 编号为 0～31 | 块内线程 0、32、64、96 都是各自的 lane 0，只有一个是块内线程 0 |
+
+**SM（流式多处理器）是运行这些线程的硬件。** 一个 CTA 驻留在一个 SM 上，一个 SM 可以同时容纳多个 CTA。程序不能从块号推断哪一个先完成。
+
+假设四个 warp 各算出 32 个部分和，放在块内共享内存中。全块同步后，第一个 warp 的第 `i` 个线程把四份第 `i` 项加起来，写到本 CTA 独占、已注册的全局显存 `src[块号][i]`。32 个单精度数就这样落到 HCA 能读取的 128 B 源区。128 个线程都执行最后一道块内屏障 `__syncthreads()`，随后只有 `threadIdx.x == 0` 的线程调用一次单线程通信接口。这样每块发一份结果。若改成每个 warp 的 lane 0 都发同一份，就会发四次。块内屏障也不会让另一个 CTA 等在这里。
+
+这里的「数据块」是应用处理的字节，「线程块」是协作计算的线程集合。二者一一对应只是一种任务划分。参见 [CUDA 线程层级](https://docs.nvidia.com/cuda/archive/12.6.0/cuda-c-programming-guide/index.html#thread-hierarchy)、[warp 与 SM](https://docs.nvidia.com/cuda/archive/12.6.0/cuda-c-programming-guide/index.html#simt-architecture) 和 [PTX 中的 CTA](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#programming-model)。
+
+回到这 64 个 CTA。它们有的只需触发已经准备好的发送，有的要临时指定目的地。下表按这一差别整理后文会用到的名称。
 
 | 名称 | 它提供哪层能力 | 对第二类动态目的地的意义 |
 | - | - | - |
@@ -602,7 +631,7 @@ sequenceDiagram
 
 ### 6.3　目标由 GPU 算出，IBRC 仍由 CPU 提交
 
-现在假设目标和偏移由 GPU 临时算出，现有模板无法覆盖。GPU 算得本次应写 B 的槽 3 后，先把「发哪 128 B、发往哪个 PE」写进软件请求环。**GPU 发布给 CPU 的是软件请求。CPU 代理构造硬件 WQE 并写门铃。**
+现在假设目标和偏移由 GPU 临时算出，现有模板无法覆盖。选用非阻塞发起的 put（NBI，nonblocking implicit），发起调用返回后可以继续计算，源区要保留到相应的完成条件满足。GPU 算得本次应写 B 的槽 3 后，先把「发哪 128 B、发往哪个 PE」写进软件请求环。**GPU 发布给 CPU 的是软件请求。CPU 代理构造硬件 WQE 并写门铃。**
 
 ```mermaid
 sequenceDiagram
@@ -620,9 +649,21 @@ sequenceDiagram
     P-->>G: 按 quiet 等要求返回完成进度
 ```
 
-GPU 先在共享环上取得一段位置，写入操作类型、本地地址、远端偏移、长度和 PE 等信息，按协议发布。以 NVSHMEM v3.4.5-0 的普通 DMA 请求为例，软件描述用四个 8 B 单元编码，含用于判定轮次或就绪的标记。网卡不会直接执行它。CPU 代理读出各单元，恢复请求，根据本地和远端注册范围决定是否切片，然后在 IBRC 后端执行 verbs 提交。进度线程轮询完成。当 GPU 调用 `quiet` 等待先前相关操作完成时，还要让代理知道要等到哪个进度，并获得确认。
+**先跟着第 17 块走过两条队列。** 第一条是 GPU 写、CPU 读的软件请求环。GPU 交出本地地址、远端偏移、长度、目标 PE 和操作类型，128 B 载荷留在显存里。第二条是 CPU 通过 provider 写、HCA 读的硬件 SQ。CPU 代理把软件请求还原出来，按注册范围决定是否切片，构造 WR，随后走第 3 节的提交路径。CPU 还要处理完成。GPU 调用 `quiet` 等待相应操作完成时，代理需要知道等待目标并返回确认。**软件请求环上腾出了空间，只能说明代理不再需要原来的请求记录，不能据此改写源数据。**
 
-为什么这样做有时很快？一个 GPU 线程只需把意图放进环。CPU 可在附近的主机缓存中准备描述符，使用成熟的 用户态 provider 和批量机制，GPU 能早些回去计算。为什么它又会卡住？当很多流式多处理器（SM）同时产生小请求，代理的解码、查表、提交与完成处理速率可能先到顶。平均到达率逼近服务率时，排队和尾延迟会放大。代理是否被调度、与 NIC 的 NUMA 距离、请求环位于何处，都会影响结果。
+现在让两个 CTA 各派一个线程发起通信。甲把第 17 块送到 B 的槽 3，乙把第 18 块送到 B 的槽 4。两个目的槽都已获准写入。乙先写完请求，CPU 就能先发乙吗？
+
+看 NVSHMEM v3.4.5-0 的同一软件通道。假设环有足够空间，甲、乙依次原子取到从字节 0 和 32 开始的位置。一条普通 DMA 请求用四个 8 B 单元编码。每个单元都带一个标记，环回到同一位置时标记翻转，让 CPU 能认出这是新一轮写入。
+
+| CPU 观察到的状态 | 代理能做什么 |
+| --- | --- |
+| 乙的四个单元齐了，甲的首单元还没到 | 当前读位置仍指向甲。代理检查这个位置的标记，不能拿乙的请求代替甲 |
+| 甲的首单元到了，偏移 24 的最后一个单元仍是旧标记 | 已能识别操作类型，还不能拿旧单元里的目标 PE 发请求 |
+| 甲的四个单元都经检查，代理已按协议处理甲 | 推进该通道的读位置，接着处理乙 |
+
+所以即使只有一个 CPU 线程往硬件 SQ 写，**多个 GPU 生产者仍会在上游的软件环相遇**。这里由 CPU 按位置核验每个单元。第 7.4 节去掉这个中间环后，同样要防止读取半成品，检查工作会移到提交硬件 SQ 的一侧。参见[代理检查首单元](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/host/proxy/proxy.cpp#L898-L945)和[等待其余单元](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/host/proxy/proxy.cpp#L392-L423)。
+
+只发一条时，GPU 写完请求就能继续计算，CPU 可以利用主机缓存和已有的 provider 批量提交。许多 CTA 同时发小请求时，即便每条请求都已写齐，代理每秒能解码、查表、提交和处理完成的数量仍然有限。到达率逼近服务率时，排队和尾延迟会放大。代理是否被调度、与 NIC 的 NUMA 距离和请求环的位置都会影响结果。
 
 源码沿 [GPU 软件请求](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/pt-to-pt/proxy_device.cuh#L156-L239) → [CPU 解析](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/host/proxy/proxy.cpp#L381-L435) → [IBRC 构造 WR](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/modules/transport/ibrc/ibrc.cpp#L1172-L1243) → [处理 CQ](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/modules/transport/ibrc/ibrc.cpp#L1072-L1108) → [代理确认 quiet](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/host/proxy/proxy.cpp#L746-L794) 阅读。注意代理控制消息经过主机，载荷仍然可以走 GDR。
 
@@ -648,6 +689,8 @@ GPU 先在共享环上取得一段位置，写入操作类型、本地地址、�
 
 ### 7.2　从对称指针和 PE 到硬件描述符
 
+第 6.3 节让 CPU 代理根据「B 的槽 3」找出远端地址。现在 GPU 要独立完成这一步。最直接的做法是预先给它一张表，按 PE 和接收数组查地址。若每个 PE 的接收对象都遵循同样的相对布局，就可以只记各个堆的起点，再用本地对象算出偏移。这是下面使用对称堆的理由。只有一个固定接收数组时，直接交换各端的数组起点也能定位槽 3。
+
 沿用第 17 块的 128 B，但把地址示例换成设备侧对称堆。约定槽 3 距本机对称堆起点 `0x1080`。这里特意复用第 2.3 节的偏移数值，基址、内存对象和 key 都已更换。槽号与地址的对应关系来自应用约定。
 
 设每个 PE 按约定在对称堆的相同相对位置分配接收槽。A 的堆基址为 `0x40000000`，B 的为 `0x90000000`。A 传给 put 的对称目的指针为 `0x40001080`，目标 PE 是 B。简化到单一连续堆、相同偏移布局，可写成
@@ -659,11 +702,11 @@ remote_va = 0x90000000 + 0x1080     = 0x90001080
 
 A 给出的是自己地址空间里代表该对称对象的指针。运行时知道目标是谁，因而能找到 B 的堆基址、该段对应的 rkey，并按所选网卡查源 lkey。这个算式不要求两边指针数值相同。若跨注册范围，库可能先把一次 put 拆成多个 WQE。第 3 节中「一个 WR 产生一条 WQE」的例子仍成立，只是一个高层调用未必只有一条底层请求。
 
-下面跟踪非阻塞发起（NBI，nonblocking implicit）分支。调用返回后发起线程可以继续计算，但尚未获得复用源区的许可。先追到第 7.5 节的本地回收，再在第 9.4 节对照另一种带信号的阻塞调用。
+继续跟踪第 6.3 节的 NBI 分支。调用返回后发起线程可以继续计算，但尚未获得复用源区的许可。先追到第 7.5 节的本地回收，再在第 9.4 节对照另一种带信号的阻塞调用。
 
 同节点若有直接 peer 映射，某些 NVSHMEM 调用会选 GPU 直接复制。跨节点才沿本文选定的网络路径分派。先看[本地 peer 判断](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/common/nvshmemi_common_device.cuh#L493-L516) 和 [远端 NBI 分派](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/pt-to-pt/transfer_device.cuh#L175-L185)。
 
-[QP 选择](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/pt-to-pt/ibgda_device.cuh#L1853-L1861)会检查是否启用了 RC 以及目标身份。RC 的连接已记录目标，非内联单 SGE 的 [GPU 填 WQE 分支](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/pt-to-pt/ibgda_device.cuh#L637-L705)和 用户态 provider 同样填 CTRL、RADDR、DATA 三段。换成动态连接 DCI 时还要提供目标信息，例如地址向量，段数可变。第 3.1 节的 48 B 描述符算例适用于这里选定的普通 RC 路径。
+[QP 选择](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/pt-to-pt/ibgda_device.cuh#L1853-L1861)会检查是否启用了 RC 以及目标身份。RC 的连接已记录目标，非内联单 SGE 的 [GPU 填 WQE 分支](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/pt-to-pt/ibgda_device.cuh#L637-L705)和用户态 provider 同样填 CTRL、RADDR、DATA 三段。换成动态连接 DCI 时还要提供目标信息，例如地址向量，段数可变。第 3.1 节的 48 B 描述符算例适用于这里选定的普通 RC 路径。
 
 将算出的地址放回第 3.1 节的三段。CTRL 填 A 上连向 B 的本地 QPN、队列位置与 WRITE 命令，RADDR 填 `0x90001080` 和 B 的 rkey，DATA 填 128、A 的源显存地址与 lkey。这里假设两个区间各自落在一个注册范围内。原来 CPU 生成的硬件描述符，现在由 GPU 直接填好。
 
@@ -692,45 +735,129 @@ sequenceDiagram
     end
 ```
 
-对照第 5.4 节，两块 HCA 之间的载荷和 B 的目标写没有改变。按第 1.2 节的四个动作逐项看，GPU 算出目的地、把请求写入显存 SQ、经 UAR 触发网卡、在需要时从显存 CQ 读完成进度。这就回答了开头第二问。\*\*从决定目的地到通知网卡，A 的 GPU 都能在运行时独立完成。\*\*CPU 仍在初始化时建立资源，B 也还需要自己的消费协议。
+对照第 5.4 节，两块 HCA 之间的载荷和 B 的目标写没有改变。按第 1.2 节的四个动作逐项看，GPU 算出目的地、把请求写入显存 SQ、经 UAR 触发网卡、在需要时从显存 CQ 读完成进度。这就回答了开头第二问。**从决定目的地到通知网卡，A 的 GPU 都能在运行时独立完成。**CPU 仍在初始化时建立资源，B 也还需要自己的消费协议。
 
 保持普通门铃和非内联，两个方案都要先取描述符、再取源数据。变化在于第一次读从主存移到显存。只有把对照组改成 CPU BlueFlame 推送时，才可能相对于该对照组多出一次取 WQE 的依赖。图里只跟踪一个提交者。再让其他 GPU 线程块也写同一个 SQ，就必须解释网卡如何避开尚未填完的槽。
 
-### 7.4　两个 CTA 抢一条 SQ，为什么原子加还不够
+### 7.4　两个 CTA 共享一条 SQ，为什么原子取号还不够
 
-CTA 是 CUDA 线程块，warp 是通常由 32 个线程组成的执行组。让甲提交第 17 块，乙提交另一块写往不同目标槽的数据。两者共享一条 SQ，各占一个 WQEBB。把回绕索引展开，当前从 100 开始分配。100、101 是 A 的队列位置，与业务块号 17、B 的目标槽号 3 分属不同的编号空间。
+沿用第 6.3 节的两份结果。这次甲、乙的代表线程直接往硬件 SQ 填 WQE。它们都发往 B，假设只有一块网卡，A 到 B 只配一条 RC QP。于是两个线程即使写不同的远端地址，也要使用同一条本地 SQ。配置多条 QP 时，库可以按 CTA、SM 或 warp 编号选择队列，多个生产者仍可能选中同一条。可核对[这个版本的 RC 选择函数](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/pt-to-pt/ibgda_device.cuh#L1815-L1851)。
 
-| 时刻 | CTA 甲 | CTA 乙 | 安全可发布的连续前缀末端（不含该位置） |
-| - | - | - | - |
-| t0 | 原子预留 100，随后暂时停顿 | 尚未预留 | 100 |
-| t1 | 仍未写完 | 预留 101，先填完 | 100 |
-| t2 | 填好 100，按要求使其可见 | 等待前一段连续就绪 | 可推进到 101，未必立刻敲铃 |
-| t3 | 完成协作 | 101 的就绪已和前缀连接 | 可一次发布到 102 |
+| 谁调用单线程 put | A 要发的业务数据 | B 已授权的目的地 | A 本地 SQ 的逻辑位置 |
+| --- | --- | --- | --- |
+| CTA 甲的线程 0 | 第 17 块，128 B | 槽 3 | 100 |
+| CTA 乙的线程 0 | 第 18 块，128 B | 槽 4 | 101 |
 
-t1 若乙直接把 102 写给设备，设备有权读取 100，而该槽里可能仍是上一次绕环留下的地址。**原子预留解决唯一性，连续就绪解决完整性，内存序解决可见性。** 三件事要同时满足。
+甲、乙各自先做第 6.1 节的块内同步。这样甲的代表线程知道自己的 128 B 已经准备好，仍然不知道乙填 WQE 的进度。这里先假设每条 WRITE 只占一个 64 B 基本块（WQEBB），无切片、无额外指令。**100 和 101 按发送队列的基本块计数**，与数据块编号、接收槽编号各自独立。
 
-[ibgda_submit_requests](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/pt-to-pt/ibgda_device.cuh#L1652-L1696) 的核心是等待 `ready_head` 等于自己预留的起点，再用 CAS 把它连到本段终点。某个 CTA 可能替另一个 CTA 敲门铃，因而原写入者必须先建立必要的可见性。另一个 CTA 事后执行屏障，未必能替它完成这一点。
+#### 7.4.1　先拿到位置，再确认可以写
 
-在原生模式中，可以用以下不变量理解逻辑进度。它省略了正在执行的 MMIO 和计数器回绕。
+假设 SQ 有 128 个基本块。先把环展开，逻辑编号 `k` 落在物理位置 `k mod 128`。甲、乙对同一计数器做原子加一，每次取回加之前的值。甲拿到 100，乙拿到 101，下一次就会分到 102。只要物理位置可用，两人就能并行填写各自的 WQE。
+
+取号只保证编号不同。下一圈的 228 和这一圈的 100 都落在物理位置 100。若网卡还在使用旧指令，新的生产者即使取到了 228 也得等。代码[先取号](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/pt-to-pt/ibgda_device.cuh#L1945-L1970)，再[检查旧位置能否复用](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/pt-to-pt/ibgda_device.cuh#L1715-L1732)。本轮假设 100 和 101 都已可写。
+
+#### 7.4.2　乙先写完，网卡为什么还得等甲
+
+本例网卡按 SQ 顺序取工作。用一个数字表示「这次可以取到哪里」，约定它是**结束位置，不含该位置**。若先前已通知到 100，这次通知到 102，新增的就是 `[100, 102)`，包括甲和乙两条。乙没法用这个数字单独表达「只取 101，跳过 100」。这里的原生 IBGDA 把新末端的低位编码进门铃。第 3.2 节普通 CPU 路径的 8 B 取自 WQE 控制段，两条路径交付连续区间的要求相同，门铃编码各按实现解释。
+
+先看两个数。`resv_head` 是下一个可分配的编号。`ready_head` 是从队首连续准备好的区间末端，也就是第一个还没接上的位置。假设之前的工作均已处理，从 100 开始。
+
+| 发生的事 | `resv_head` | `ready_head` | 现在能向网卡多交哪些指令 |
+| --- | --- | --- | --- |
+| 甲取到 100，填到一半暂停 | 101 | 100 | 无 |
+| 乙取到 101，先填完 | 102 | 100 | 无。100 还缺字段 |
+| 甲填完并按要求发布自己的写入，推进就绪位置 | 102 | 101 | 最多交出 100 |
+| 乙发现前一段已接上，推进就绪位置 | 102 | 102 | 如果尚未敲铃，可一起交出 100 和 101 |
+
+第二行若直接拿 `resv_head = 102` 敲门铃，HCA 可能把甲刚写的新目标地址和上一圈的旧源地址拼成一条请求。甲乙即使从未写过同一个字节，这个错误仍然会发生。
+
+源码怎样把第二行挡住？[ibgda_submit_requests](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/pt-to-pt/ibgda_device.cuh#L1649-L1696) 使用原子比较并交换（CAS）。乙尝试「仅当 `ready_head` 等于我的起点 101 时，才把它改为 102」。读到 100 就保持原值并重试。甲先把 100 推到 101，乙才会成功。若甲长期停顿，已经填好的乙也被堵住，这就是这条共享 SQ 上的队头阻塞。
+
+**还要保证谁能看到这些写入。** 数字按顺序变化，只证明两次更新有先后。若乙最终代甲敲铃，甲写的描述符也必须对网卡可见。跨 CTA 共享时，这个版本要求每个写入者在推进就绪位置前执行规定的内存屏障。乙事后的屏障无法替甲补上这一步。第 6.1 节的块内同步解决的是生产源数据时同一 CTA 内的协作，作用范围也不同。
+
+至此两条 WQE 都可以交给网卡。究竟由谁敲铃、敲几次，还没有决定。
+
+### 7.5　两条 WQE 都准备好了，谁来敲门铃
+
+**先区分两种次序。** 甲必须先把就绪位置从 100 推到 101，乙才能推到 102。但甲推进后可能立刻暂停，乙完全可能先走到写门铃的代码。第 7.4 节保证了前一种次序。后一种次序需要另外处理。
+
+#### 7.5.1　什么时候可以少敲一次
+
+先按第 7.4 节表格中的顺序走一遍。假设合批阈值为 32，甲做判断时乙已取号，后面没人继续取号。甲把就绪位置推到 101，看到已经分配到 102，100 到 101 也没有跨过下一个 32 的倍数 128，于是先不敲铃。乙随后把就绪位置推到 102，追上了分配位置，一次门铃就能交出两条 WRITE。
+
+如果这次只有甲一条呢？甲准备好时，就绪位置和分配位置都是 101。它自己就会尝试敲铃，无须再等 31 条。若新请求源源不断，还可以在越过批次边界或本次提交量达到阈值时尝试发布。三项条件满足任一项即可，见[发布条件](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/pt-to-pt/ibgda_device.cuh#L1682-L1696)。
+
+#### 7.5.2　甲要报 101，乙已经报过 102，怎么办
+
+现在只把合批阈值改为 1，让两人都满足发布条件。`prod_idx` 记录这条 QP 上软件已经选定要提交到哪里，初值为 100。每个线程都有一个局部候选值 `candidate = 本段起点 + 占用的基本块数`。甲算出 `100 + 1 = 101`，乙算出 `101 + 1 = 102`。即使共享的 `ready_head` 后来变成 102，甲手里的候选值仍是 101。下面只看原生 IBGDA，即 GPU 自己写硬件门铃的分支。
+
+| 顺序 | 谁做了什么 | `prod_idx` | 软件向 UAR 发出什么通知 |
+| --- | --- | --- | --- |
+| 1 | 甲已把就绪位置推到 101，拿着候选值 101，在拿锁前暂停 | 100 | 无 |
+| 2 | 乙把就绪位置推到 102，先拿到这条 QP 的提交锁 | 100 | 无 |
+| 3 | 乙将软件记录从 100 提到 102，更新 DBR，写门铃，释放锁 | 102 | 到 102，包含 100 和 101 |
+| 4 | 甲恢复，拿锁，发现自己的 101 小于已记录的 102，直接释放锁 | 102 | 无 |
+
+甲的第 17 块照常发送。**跳过的是甲迟到的那次通知。** 乙通知到 102 时，甲的位置 100 已经包含在内。若甲再写回 101，就会把较旧的位置放到较新的通知之后。
+
+比较大小和加锁各保护什么？分别去掉一项，看看会出什么错。
+
+- **只加锁，拿到锁就写。** 第 4 步仍会发生。锁保证两人轮流写，无法保证拿锁的顺序与候选值的大小一致。
+- **只原子取最大值，随即在锁外写设备。** 换一种停顿位置。甲先把软件记录从 100 改成 101，尚未写 DBR 就暂停。乙把它改成 102 并敲铃。甲回来继续执行先前通过的判断，仍可能写出旧的 101。内存里的计数始终递增，两次设备写却反了。
+
+所以[原生提交函数](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/pt-to-pt/ibgda_device.cuh#L1603-L1627)把判断与设备写放进同一个临界区。下面是跨 CTA 共享时的逻辑，省略类型、地址和字节序。
 
 ```text
-已确认可回收的前缀 ≤ 已提交的前缀 ≤ 连续填好的前缀 ≤ 已预留的前缀
-可安全写入的每个逻辑槽位 k 必须满足 k < 已回收前缀末端 + SQ 容量
+拿到本 QP 的提交锁
+old = atomicMax(&prod_idx, candidate)    // 留下较大值，返回更新前的值
+如果 candidate > old
+    按该路径要求定序
+    更新内存中的 DBR
+    再次定序
+    向 UAR 写门铃
+释放提交锁
 ```
 
-实际代码分别涉及 `cons_idx`、`prod_idx`、`ready_head`、`resv_head`。CPU 辅助时还要单独记住 CPU 真实敲铃的进度。GPU 发布给代理的索引并不证明 MMIO 已经发生。某个 CTA 卡住，后面的生产者也可能等待，这解释了共享 QP 的队头阻塞。
+`atomicMax` 在这里同时完成比较、更新和取回旧值。要理解上面的竞态，可以假设所有写入者都受同一把锁保护，在锁内比较后决定是否更新。实际代码还要处理其他线程在锁外读取进度时的并发与内存序，不能由这个简化模型推断可以直接换成普通读写。
 
-**拿到编号和能写入物理槽之间还隔了一步。** [预留函数](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/pt-to-pt/ibgda_device.cuh#L1945-L1971)先原子增加 `resv_head`，再[等待旧槽可回收](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/pt-to-pt/ibgda_device.cuh#L1715-L1732)。因此不能把「已取号数量」当作「已经占用的物理槽数量」。假设环有 128 个基本块，编号 228 会绕回编号 100 的位置。即使 228 已经分配，100 未回收时也不能覆盖它。
+这里软件先更新 `prod_idx`，之后才执行 MMIO。即使看到 `prod_idx = 102`，也不能单凭这个读数断言设备已收到通知。锁只覆盖这一段提交工作，甲、乙仍能并行填 WQE。若改为从填第一笔开始就持锁，就更接近第 3.2 节的 CPU 做法，代价是把填不同槽的时间也串行化。
 
-### 7.5　合并门铃、回收完成与锁的代价
+[DBR 和门铃的写法](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/pt-to-pt/ibgda_device.cuh#L1570-L1601)还有两个细节。软件比较展开后的完整计数，设备字段只编码生产位置的低 16 位。这里写往 UAR 的 8 B 包含生产位置和 QPN，变量名虽含 `bf`，这次没有推送完整 WQE。[屏障的具体实现](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/pt-to-pt/ibgda_device.cuh#L186-L219)取决于内存位置和作用域。
 
-在 v3.4.5-0 中，连续就绪的末端追上当前预留末端、跨过批次边界或本批已达到阈值，都可能触发发布。因此即使批阈值配置为 32，孤立请求也不需要等第 32 条才发送。原生分支获取提交锁，单调更新已提交位置，跳过被其他线程覆盖的旧进度，按路径执行屏障、写 DBR、再次定序、写门铃。这里门铃是包含生产位置与 QPN 的 8 B 写入，变量名含 bf 也不能据此断定推送了整个 WQE。
+#### 7.5.3　通知到 102，为什么还不能覆盖 100
 
-[设备端 DBR 和门铃](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/pt-to-pt/ibgda_device.cuh#L1570-L1650) 与 [屏障实现](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/pt-to-pt/ibgda_device.cuh#L186-L219) 值得合起来看。使用何种屏障依内存位置、共享范围和编译路径变化，不能一律写成两次 `__threadfence_system()`。多请求共用门铃也不代表多个 WRITE 自动合并成一条网络消息。
+在上表第 3 步，网卡可能才刚准备读取 100。此时若允许下一圈的 228 写进来，甲的指令就会被覆盖。还需要第四个位置 `cons_idx`，记录软件已根据成功完成确认可以回收的范围。
 
-这一实现启用 [collapsed CQ](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/modules/transport/ibgda/ibgda.cpp#L1176-L1188)，用 CQ 观察累计完成进度。GPU 在需要时读取设备更新的 WQE 计数，处理低位回绕，推进已消费位置。并非每个应用线程都要拿一个完整 `ibv_wc`。队列快满时，即使应用选用 NBI，也可能被迫等待以回收槽。看[完成计数处理](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/pt-to-pt/ibgda_device.cuh#L455-L574)、[单 QP quiet](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/pt-to-pt/ibgda_device.cuh#L1698-L1729) 和 [多 QP 完成与排序](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/pt-to-pt/ibgda_device.cuh#L3419-L3483)。多配 QP 可能减轻抢锁，同时增大遍历、状态和跨队列同步开销。
+| 这条 SQ 上的事件 | 预留 `resv_head` | 连续就绪 `ready_head` | 提交记录 `prod_idx` | 可回收 `cons_idx` |
+| --- | --- | --- | --- | --- |
+| 开始，旧工作全已回收 | 100 | 100 | 100 | 100 |
+| 乙先填完，甲仍未填完 | 102 | 100 | 100 | 100 |
+| 两条均就绪，尚无人提交 | 102 | 102 | 100 | 100 |
+| 乙已敲铃，尚未检查完成 | 102 | 102 | 102 | 100 |
+| 已确认成功完成覆盖 101 | 102 | 102 | 102 | 102 |
 
-回到两个 CTA。假设 100、101 各占一个基本块，只有 101 要求报告完成。两者都就绪后，一次门铃可把进度推到 102。等 GPU 观察到覆盖 101 的成功完成，两个基本块都可回收，下一圈的 228、229 就能复用这两个位置。**这里回收的是 A 的队列空间。** 第 7.2 节发起 NBI 的应用线程要等相应 `quiet` 完成，再把源区交还生产者。B 的目标槽仍要等第 9 节的消费回执。
+这张表记录逻辑时刻的状态。对正常运行的这条原生 SQ，把回绕计数展开后，有 `cons_idx ≤ prod_idx ≤ ready_head ≤ resv_head`。容量为 128 时，位置 `k` 可覆写旧槽的条件是 `k < cons_idx + 128`。倒数第二行代入 `228 < 228`，不成立。最后一行代入 `228 < 230`，228 和 229 都能写了。若只确认到末端 101，在这两个位置里就只能写 228，写 229 还得等。
+
+**门铃次数和完成报告次数分开算。** 这里两个线程分别发起单条普通 RC put，各自都可能在本组末条 WQE 上[请求 CQ 更新](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/pt-to-pt/ibgda_device.cuh#L2170-L2197)。共用一次门铃仍能有两个完成更新。这个版本启用 [collapsed CQ](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/modules/transport/ibgda/ibgda.cpp#L1176-L1188)，软件可以从最新进度判断先前的工作是否完成。若首次检查就读到了覆盖 101 的成功进度，仍可一次回收两个位置，无需逐条取回两个 `ibv_wc`。
+
+[轮询代码](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/pt-to-pt/ibgda_device.cuh#L455-L574)把设备报告的 WQE 编号换算成不含末端的进度，并处理低位回绕。例如本轮报告 101，对应的末端就是 102。队列快满时，即便发起的是 NBI，下一次取槽也可能等在这里。[单 QP quiet](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/pt-to-pt/ibgda_device.cuh#L1698-L1713)则取当时的 `ready_head` 作为等待目标，再查完成。
+
+**若甲没敲铃就调用 `quiet`，谁让它等到完成？** 回到阈值 32 的例子。假设甲读到 `ready_head = 101`，此时 `prod_idx = 100`，乙已经取号但还没接上。甲等的是覆盖位置 100 的完成。[这段轮询](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/pt-to-pt/ibgda_device.cuh#L505-L514)会先等提交进度赶上目标，再检查设备完成计数。按这个时序，乙必须继续推进到 102 并敲铃，甲才有机会等到自己的完成。乙迟迟不推进，甲也可能卡住。
+
+回到上表，`cons_idx = 102` 只说明 A 已回收这段 SQ 空间。第 7.2 节的应用要复用 NBI 源区，仍需完成相应的 `quiet` 并同步复用者。要再次写 B 的槽 3，还得等第 9 节的消费回执。
+
+#### 7.5.4　换成 CPU 代理，哪些问题还在
+
+把甲、乙想成任意两个生产者。共享有界环时，先问谁分配位置、谁确认旧位置能复用。再问谁检查新内容完整可见、谁按正确次序通知消费者。最后问消费者用什么证据归还空间。下面每一行都可以拿「甲慢、乙快」来检验。
+
+| 路径 | 甲、乙在哪里相遇 | 谁防止半成品被消费 | 谁通知 HCA |
+| --- | --- | --- | --- |
+| 第 3.2 节，两个 CPU 线程共享 SQ | 硬件 SQ | 普通 mlx5 provider 用 SQ 锁把填队列到提交串起来 | 当前持锁的 CPU 线程 |
+| 第 6.3 节，IBRC 单代理写这条 SQ | GPU 到 CPU 的软件环 | CPU 按读位置检查本轮标记，恢复完整请求后才填硬件 SQ | CPU 经 provider 提交 |
+| 第 7.4～7.5 节，原生 IBGDA | GPU 直接写硬件 SQ | GPU 各自填槽，按连续前缀发布，再串行处理门铃 | 取得提交锁且带来新进度的 GPU 线程 |
+| 第 7.6 节，CPU 辅助 IBGDA | GPU 仍共享硬件 SQ，另有共享进度值 | GPU 仍要排除空缺，再把递增的末端交给 CPU | CPU 只对新的进度敲铃 |
+
+如果单个代理独占硬件 SQ，这一层没有两名提交者争着敲铃，但上游可能有许多生产者。若多个代理共写同一条 SQ，又要在这一层协调。也可以把甲、乙分到不同 QP，减少彼此等待，代价是维护更多队列和完成状态，跨队列需要的顺序也要另外保证。可对照[多 QP 的完成与排序处理](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/pt-to-pt/ibgda_device.cuh#L3419-L3483)。
 
 ### 7.6　CPU 辅助的 IBGDA 到底还剩多少 CPU 工作
 
@@ -751,6 +878,8 @@ sequenceDiagram
 ```
 
 查看 [GPU 发布索引](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/pt-to-pt/ibgda_device.cuh#L1630-L1648) 和 [CPU progress 循环](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/modules/transport/ibgda/ibgda.cpp#L429-L492)。CPU 在这里按队列检查递增位置，更新 DBR，执行 release fence，再写 UAR。它不必重新解析每个远端地址，也不必再次生成数据段。
+
+再让甲的 101 晚到。第 7.5 节原生分支在锁内直接写设备，这个分支改为让 GPU 先对 `prod_idx` 取原子最大值，有新进度时再用 `atomicMax_system` 更新 CPU 也能观察的共享位置。如果甲通过了第一处判断却停在第二处更新前，乙已经把共享位置推到 102，甲再尝试写 101 也会留下 102。CPU 每次把读数和上次已经敲过的进度比较。若从 100 直接读到 102，就只敲一次。若先读到 101 并敲铃，稍后才读到 102，就敲两次。共享位置已经是 102 时，CPU 可能还没轮询到它。
 
 | v3.4.5-0 的 handler | GPU 发布到何处 | 谁实际写 UAR | 一个可观察差别 |
 | - | - | - | - |
@@ -784,7 +913,9 @@ poll_cq_at(send_cq, completion_target)    // 等到覆盖本次工作的进度
 
 对照第 7.4 节，`reserve_wq_slots` 对应取号和等待可用，`wqe_prepare_write` 对应填槽，`submit` 承担发布。仅凭最后这个函数名还不能判断 GPU 是否亲自写了 UAR。要继续看它选择的门铃处理方式（handler）。
 
-在 warp 协作模式中，每个 lane 可填不同槽，由一个 lane 统一提交。需要遵守参与范围和同步约定，不能随手用 `if (lane == 0)` 包住要求整个 warp 参与的接口。也不要在同一队列上任意穿插自行维护索引的低层路径与代管索引的高层路径。
+第 6.1 节由一个 CTA 产出一份结果。这里换一个任务，一个完整 warp 已经有 32 份独立数据要发。假设所选低层接口允许这样分工，每条描述符占一个基本块，代表线程一次为 32 条请求保留 `[100,132)`。lane 0 填 100，lane 1 填 101，依次到 lane 31 填 131。沿用深度 128，最后四条回绕到物理位置 0～3。若 lane 0 先填好就直接提交 132，lane 31 还没写完，就重现了第 7.4 节的空缺。先按接口要求让所有参与者完成写入、同步并保证可见，再由约定的代表提交整段。假设之前的位置都已连续就绪，这 32 条请求只用一次通知。若另一个 warp 负责的 99 还没填完，本 warp 内同步再多次也不能越过它直接报 132。
+
+**调用接口的线程范围要看接口约定。** 要求整个 warp 参与的调用由全体相应线程进入，即使库内部最后只选一个 lane 写门铃。只有允许单线程调用的那一步才能由代表单独执行。也不要在同一队列上任意混用库代管索引和调用者自行维护索引的路径。
 
 [DOCA 3.6.1 API 参考](https://networking-docs.nvidia.com/doca/archive/3-6-1/gpunetio-api-reference)给出一个重要硬件例外。普通 GPU SM 模式直接敲门铃，CPU proxy 模式需要 CPU 持续调用 `doca_gpu_verbs_cpu_proxy_progress`，该版 GPU BlueFlame 路径标为实验性。ConnectX-8 在探测到 Reliable Doorbell 支持、创建 QP 时启用对应属性并选择 `GPU_SM_NO_DBR` 后，可以跳过发送侧 QP DBR 更新。省去一条进度写并没有取消发布顺序，也不意味着 CQ 的所有记录都不再需要。
 
@@ -857,7 +988,9 @@ flowchart TD
 
 [NVIDIA 的同步说明](https://docs.nvidia.com/cuda/gpudirect-rdma/#synchronization-and-memory-ordering)指出，和外部 DMA 并发运行的 GPU 工作可能看到旧值、局部更新或乱序。把这一现象完全归结为「某一级 L2 没有被刷掉」过于具体。应用真正能依赖的是设备、映射、顺序域、同步 API 及其作用域的组合。
 
-**在已获得有效到达证据之后**，以 CUDA Driver API 为例，在拥有目标数据的 context 上执行下列判断。表的前两行用于选择范围，后三行用于判断是否需要显式 flush。槽 3 只有所属上下文中的消费者，走第一行，再看设备返回的能力。
+先跟 B 的 CPU 走一遍。假设它已核验槽 3 第 1 代的接收完成，平台也满足第 9.2 节的放置顺序。接下来只有拥有这块显存的 CUDA 上下文要读。若设备的原生顺序已覆盖这个范围，就可以提交新的消费 kernel。若没有覆盖，但支持主机端 flush，就要先在正确的上下文中执行 flush 并确认成功。假如一开始还没有到达证据，提前执行 flush 不能替代等待第 1 代。
+
+把这个判断推广到不同的读取者，先用表中前两行确定范围，再用后三行选择动作。
 
 | 条件 | 行动 |
 | - | - |
@@ -877,10 +1010,12 @@ flowchart TD
 
 现在保留第 7.3 节的原生 IBGDA 提交方式，把第 7.2 节的普通 NBI put 换成阻塞式 `nvshmem_putmem_signal`。A 以调用返回判断源区能否复用，B 则在常驻 kernel 中等待配套的信号。这里没有第 9.2 节的立即数，也不走 CPU 核验接收 WC 后启动新 kernel 的流程。在槽 3 的对称数据区 `dst` 之外，再分配两个独立、对齐且互不重叠的 64 位对称信号。B 本地的 `ready` 表示已交付的代次，A 本地的 `credit` 表示 B 已读完的代次。两者初值为 0，初始槽为空。每端各用一个一维 CTA 负责这个槽，从 `e = 1` 开始，代次不回绕。
 
-下面是两个常驻 CTA 各自循环中的一轮。假设启动方式满足所用 NVSHMEM 同步接口的要求，两个 CTA 均可取得执行进度。反向回执用 [NVSHMEM 的信号更新操作](https://docs.nvidia.com/nvshmem/api/latest/gen/api/signal.html)。省略初始化、异常和最终退出时的资源清理。
+注意这里的两个 CTA 分别在 A 和 B 上。第 7.4 节的甲、乙都在 A 上，竞争同一条 SQ。这里 A 和 B 各用一个 CTA，通过远端信号交接一个数据槽。每个 CTA 内只有块内线程 0 执行下列单线程通信调用，其余线程也要参加块内屏障。以 B 为例，第一道屏障让其他线程等线程 0 确认数据已交付，第二道让线程 0 等全体读完才归还槽位。两端之间靠 `ready` 和 `credit` 传递进度，`__syncthreads()` 只约束本块。
+
+令 `e = 1` 对应第 17 块，`n = 128` 表示字节数。B 的 `ready` 按应用代次计数，A 的 `ready_head` 按 SQ 基本块计数，看到其中一个不能推出另一个的值。下面两段代码分别在 A、B 的常驻 kernel 中并发执行，各展示循环中的一轮。假设启动方式满足所用 NVSHMEM 同步接口的要求，两个 CTA 均可取得执行进度。反向回执用 [NVSHMEM 的信号更新操作](https://docs.nvidia.com/nvshmem/api/latest/gen/api/signal.html)。省略初始化、异常和最终退出时的资源清理。
 
 ```cpp
-// A 的生产 CTA。上一代已经读完，才允许再次使用同一目标槽。
+// A 端生产 CTA。先等上一代读完，再生产本代数据。
 if (threadIdx.x == 0) {
     nvshmem_signal_wait_until(credit, NVSHMEM_CMP_EQ, e - 1);
 }
@@ -891,8 +1026,12 @@ if (threadIdx.x == 0) {
     nvshmem_putmem_signal(dst, src, n, ready, e, NVSHMEM_SIGNAL_SET, pe_B);
 }
 __syncthreads();  // blocking put 已返回，其他生产线程也可复用源
+```
 
-// B 的消费 CTA
+B 的消费 CTA 可以先进入等待。它只在收到本代信号后开始读数据。
+
+```cpp
+// B 端消费 CTA
 if (threadIdx.x == 0) {
     nvshmem_signal_wait_until(ready, NVSHMEM_CMP_EQ, e);
 }
@@ -907,7 +1046,7 @@ __syncthreads();
 
 **手推前两代。** 第一轮 A 等 `credit == 0`，初始值正好满足。全 CTA 生产完成并同步后，线程 0 发出带信号的 put。B 的线程 0 等到 `ready == 1`，再让全 CTA 越过屏障读取。B 全体读完后才更新 A 的 `credit = 1`。于是 A 的第二轮能够通过 `credit == 1` 的等待。即使 A 在第一轮早已从 put 返回，B 尚未归还第 1 代时，第 2 代也不会覆盖槽 3。
 
-示例为了便于验证，在开始生产下一块前就等 credit。若本地另有空闲源缓冲，可以把下一块的计算提前，只在即将覆盖同一个远端槽之前等待。若完全删掉回执，A 可能在 B 检查前就把 `ready` 从 `e` 推进到 `e + 1`，B 会一直等不到 `ready == e`。改等 `ready >= e` 能越过等待，却找不回已经被覆盖的字节。
+示例为了便于验证，在开始生产下一块前就等 credit。上一轮阻塞式 put 已返回且全块已同步时，A 就可以用同一块 `src` 提前生产下一份结果，只需在再次写入 B 的槽 3 之前等到回执。若完全删掉回执，A 可能在 B 检查前就把 `ready` 从 `e` 推进到 `e + 1`，B 会一直等不到 `ready == e`。改等 `ready >= e` 能越过等待，却找不回已经被覆盖的字节。
 
 [put-with-signal 契约](https://docs.nvidia.com/nvshmem/api/latest/gen/api/signal.html)保证观察到该信号更新能证明**这一操作配套的目的数据**已经交付。先前独立 put 不自动囊括在内。v3.4.5-0 的一个 [IBGDA 快路径](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/pt-to-pt/ibgda_device.cuh#L3107-L3186)依次准备 RDMA WRITE 和更新信号的原子 WQE，必要时补 NOP 形成完成点。信号在目标内存中，和写入接收 CQE 的 32 位 immediate 属于不同协议。即使只调用一次函数，也未必只消耗一个 WQEBB。
 
@@ -1088,11 +1227,13 @@ B有效 ≤ min(Bsrc, Bnet, Bdst, n × R, n × W / T)
 
 ### 12.4　绕开代理，小消息更容易填满链路吗
 
-[NVIDIA，2022，NVSHMEM 与 GPUDirect Async，图 3～5](https://developer.nvidia.com/blog/improving-network-performance-of-hpc-systems-using-nvidia-magnum-io-nvshmem-and-gpudirect-async/)。测试环境为四台 DGX-A100，ConnectX-6、200 Gb/s IB、Quantum HDR。点对点带宽实验用不同节点的两个 PE，按 CTA 分配 QP。
+[NVIDIA，2022，NVSHMEM 与 GPUDirect Async，图 3～5](https://developer.nvidia.com/blog/improving-network-performance-of-hpc-systems-using-nvidia-magnum-io-nvshmem-and-gpudirect-async/)。测试环境为四台 DGX-A100，ConnectX-6、200 Gb/s IB、Quantum HDR。点对点带宽实验用不同节点的两个 PE，按 CTA 分配 QP。这里增加 CTA 会改变可用的并行队列资源。第 7.4 节则固定一条 SQ 让多个 CTA 共享，不能用下面的数字直接估算那把提交锁的成本。
 
 - `shmem_put_bw` 每 CTA 一个通信线程。IBRC 在至少 4 个 CTA、16 KiB 时能达到峰值，IBGDA 在 64 个 CTA、2 KiB 时即可达到峰值。小于 1 KiB 的 block put 吞吐最高相差 9.5 倍。这是各自扩展并发的结果。
 
 - `shmem_p_bw` 换成每 CTA 1024 个线程，每次提交 8 B 标量。IBRC 约 1.7 MOPS，IBGDA 未合并时最高约 180 MOPS。满足 warp 内连续地址等合并条件后，逻辑操作率可接近 2000 MOPS。多个逻辑操作共用网络请求，不能将它解读为网卡每秒处理 20 亿条独立 WRITE。
+
+**用同样的 256 B 算两种合并。** 假设一个 warp 的 32 个线程各写 8 B。若各自生成一条 WRITE，共用一次门铃，就有 32 次逻辑写、32 条 WRITE、1 次门铃。若目的地和地址布局等条件允许库把相邻写入合成一条 256 B WRITE，且这批单独敲铃，就有 32 次逻辑写、1 条 WRITE、1 次门铃。因此 2000 MOPS 的 8 B 逻辑写对应约 16 GB/s 的载荷。只有假设每次都恰好 32 合 1，才可换算成约 62.5 M 条 WRITE/s。后一个数字是算例，实际合并宽度要看实现。把计数代入第 11.2 节的公式时，第一种方案的每请求字节数是 8，第二种是 256，速率 R 都要按每秒的网络请求数算。
 
 这组实验支持「代理提交率可能限制小包吞吐」的预测。合并多个 WQE 的门铃减少的是通知次数，合并连续标量写还改变了每条网络请求承载的字节数。两者对第 11.2 节公式中的 R 和 n 有不同影响。实验没有回答每条消息都要等对端回复时谁更快。
 
@@ -1138,6 +1279,8 @@ B有效 ≤ min(Bsrc, Bnet, Bdst, n × R, n × W / T)
 **第一轮，分开测网卡访问和应用搬运。** 固定双机、NIC、端口、CPU 亲和性、路径 MTU 和 CPU 提交。先用预先填好的缓冲区，分别把 H2RH 与 D2RH、H2RH 与 H2RD 对比，再测 D2RD，观察两端叠加的效果。随后固定两端 GPU 生产和消费，比较双端暂存与直接 D2RD，从同一生产完成事件量到 B 可读。前一组测网卡读写，后一组包含拷贝和必要的同步。尽可能统一非内联、单 SGE、CQ moderation、队列深度、消息尺寸和在途数。先验证注册和远端正确性，再比较 8 B、128 B、512 B、2 KiB、10 KiB、16 KiB、1 MiB。检查 [perftest](https://github.com/linux-rdma/perftest) 所用版本、编译时 CUDA 支持和接收端配置，不能仅凭命令名称判断两端缓冲类型。
 
 **第二轮，比较提交路径。** 保持直接 D2RD 和相同的数据交付要求。比较 CPU verbs、IBRC、IBGDA 直接门铃、可用时的辅助门铃及 GPUNetIO。先做单线程、单在途、每次完成等待，再逐步增加在途、CTA、QP，每次扫描只调一个参数，其余固定。若系统不支持某种模式，将该格记为不可用，禁止把自动回退后的结果贴上原生标签。逐请求 quiet 和批量 quiet 分开报告。跨库比较先给出整条路径的差异，不能直接归给某个门铃动作。
+
+要验证第 7.4～7.5 节，先固定一条 QP、每个 CTA 只用一个通信线程，给每个请求不同的远端槽。先比较一个和多个 CTA，再固定 CTA 数调整批阈值。若能插桩，分别记录取号到可写、填好到接上连续前缀、等提交锁、等回收的时间，以及实际门铃次数。若减少门铃后吞吐仍无变化，先查生产者是否在等前一段就绪或等旧槽回收。IBRC 对照组另测软件环占用与代理处理率。单凭总耗时无法分辨这几种等待。
 
 接着按第 12.6 节前三问的顺序做配对。硬件或软件不支持时保留空项，不把不同系统的差值算作某个动作的成本。
 
@@ -1264,7 +1407,7 @@ A 的 GPU 刚算出第 17 个数据块，共 128 B。按这轮计算的路由，
 | 原生 IBGDA，GPU handler | GPU | GPU | GPU | GPU |
 | GPUNetIO Verbs GDAKI | GPU | GPU | GPU 或 CPU 辅助 | 通常 GPU |
 
-这张表能解释一个常见现象。代码里在 CUDA kernel 中调用了 `put`，抓到的网络消息也是 RDMA WRITE，CPU 上却仍有一个忙轮询线程。GPU 可以只负责产生意图，也可以把几乎所有工作做完，仅留下最后一次内存映射 I/O（MMIO）写 给 CPU。要定位线程的责任，检查它在读完整请求还是只读生产者索引。
+这张表能解释一个常见现象。代码里在 CUDA kernel 中调用了 `put`，抓到的网络消息也是 RDMA WRITE，CPU 上却仍有一个忙轮询线程。GPU 可以只负责产生意图，也可以把几乎所有工作做完，仅留下最后一次内存映射 I/O（MMIO）写给 CPU。要定位线程的责任，检查它在读完整请求还是只读生产者索引。
 
 ### 1.3　用 128 B 追地址，用 10 KiB 区分页和包
 
@@ -1303,7 +1446,7 @@ flowchart TD
     C -->|"provider 读取"| P
 ~~~
 
-**还没取到 WQE，网卡怎样知道去哪里取它？** 读队列用的是建队时保存的寻址信息，无须先读出 WQE 里的 lkey。以 mlx5 用户 QP 为例，内核 mlx5_ib 驱动把队列缓冲区的页地址数组 PAS、页偏移、队列尺寸和 DBR 地址等放入创建命令。设备有 QP 标识和消费位置就能找到待取描述符。描述符里的 lkey 用于随后访问业务数据。CQ 又有自己的寻址上下文。
+**还没取到 WQE，网卡怎样知道去哪里取它？** 读队列用的是建队时保存的寻址信息，无须先读出 WQE 里的 lkey。以 mlx5 用户 QP 为例，内核 mlx5_ib 驱动把队列缓冲区的页地址数组 PAS、页偏移、队列尺寸和 DBR 地址等放入创建命令。假设门铃已经通知 A 的 HCA 有新工作。用 A 的本地 QPN 选中 QP 后，设备能结合 SQ 的布局和当前消费位置，算出下一个描述符的队列内偏移，再按建队时提供的页信息定位相应的 DMA 地址。这里不要求队列的所有页物理连续。描述符里的 lkey 用于随后访问业务数据。CQ 又有自己的寻址上下文。
 
 下面的队列代码取自 rdma-core v56.0 和 Linux v6.12。第 2.2 节另用 Linux v6.14 说明 MR 注册，两组代码分别解释建队和注册。可核验 [UAR 映射](https://github.com/linux-rdma/rdma-core/blob/v56.0/providers/mlx5/mlx5.c#L2179-L2205)、[用户 QP 地址传递](https://github.com/linux-rdma/rdma-core/blob/v56.0/providers/mlx5/verbs.c#L2650-L2661)、Linux 的 [QP 页地址](https://github.com/torvalds/linux/blob/v6.12/drivers/infiniband/hw/mlx5/qp.c#L990-L1048)、[CQ 页地址](https://github.com/torvalds/linux/blob/v6.12/drivers/infiniband/hw/mlx5/cq.c#L753-L794) 和 [DBR 映射](https://github.com/torvalds/linux/blob/v6.12/drivers/infiniband/hw/mlx5/doorbell.c#L48-L84)。用户态 verbs 的稳态提交通常不需要每条 WR 再陷入内核。
 
@@ -1496,6 +1639,10 @@ DS 按 16 B 计数。这里 48 B 有效描述占一个 64 B WQEBB，后者是发
 
 把 SQ 看作一段会回绕的数组。生产者有权写某个槽，只说明它预留了空间。设备得知此槽可以执行之前，还需要保证描述符和先前准备好的数据已经能按要求被设备观察到。
 
+**若两个 CPU 线程同时向一个 QP 发送呢？** 设甲刚填完远端地址，源地址还没写，乙已准备好下一条请求。若乙能直接把整段队列交给网卡，网卡就可能读到甲的半条指令。rdma-core v56.0 的普通 mlx5 共享 SQ 路径把这段工作串行化。甲[先拿 SQ 锁](https://github.com/linux-rdma/rdma-core/blob/v56.0/providers/mlx5/qp.c#L804-L833)，填好本批 WQE，调用下方的 `post_send_db`，[返回后才解锁](https://github.com/linux-rdma/rdma-core/blob/v56.0/providers/mlx5/qp.c#L1147-L1156)。乙得等甲交完这批工作才能进来。下文的共享门铃锁另有用途，它保护的是多个写入者可能共用的 MMIO 区域。
+
+共享一个有界环，生产者需要拿到互不重叠且可复用的位置，写完内容，再让消费者看到完整的工作。消费者用完后，生产者才能在下一圈覆写。这条 CPU 路径把多位生产者的填入和通知串行化。第 6.3 节会让多个生产者并行填写，由消费者检查就绪标记。第 7.4 节则让生产者自己确认哪些工作已经连续填好。
+
 以 [post_send_db](https://github.com/linux-rdma/rdma-core/blob/v56.0/providers/mlx5/qp.c#L754-L801) 为例，按事件重写成伪代码如下。
 
 ~~~text
@@ -1510,7 +1657,7 @@ udma_to_device_barrier()
 
 - **DBR 是内存记录。** 它保存进度，网卡可按实现用于恢复、核对等。它和每条 WQE 的有效载荷相互独立。发送 DBR 低位会回绕，完整软件状态还有其他计数。
 
-- **门铃是设备事务。** 写 UAR 把「有一批新工作」送给 HCA。门铃可以合并多条 WQE。若靠设备不断扫描所有主存队列，空闲队列也会消耗访存和调度资源。
+- **门铃是设备事务。** 写 UAR 把「有一批新工作」送给 HCA。一次门铃可以通知网卡处理多条 WQE。若靠设备不断扫描所有主存队列，空闲队列也会消耗访存和调度资源。
 
 - **屏障回答谁先被谁看见。** 如果设备先看到门铃，再看到旧的 WQE，可能用上一轮的地址取数。若多个 CPU 共用写合并映射，只在普通内存上解锁，前一个核的 MMIO 写仍可能滞留。provider 依架构处理这些顺序。AArch64 上尤其不能从 C 语句的书写次序直接推断设备观察次序。
 
@@ -1650,7 +1797,9 @@ flowchart TD
     P["可选的 CPU 用户映射"] -->|"如 GDRCopy"| B
 ~~~
 
-先沿第 2.2 节的顺序追一次读。HCA 根据 MR 得到设备 DMA 地址，平台把事务路由到 GPU 对外提供的 BAR1 地址窗口，GPU 再把窗口地址映射到显存。NVIDIA 内核 GPU 驱动管理窗口与显存之间的映射。为区分显存、窗口和第 2.3 节的 MR 起点，分别用 $V_{\mathrm{GPU}}$、$W$ 和 $V$ 表示显存字节位置的集合、BAR1 的地址范围和 MR 的数值起点。
+先沿第 2.2 节的顺序追一次读。HCA 根据 MR 得到设备 DMA 地址，平台把事务路由到 GPU 对外提供的 BAR1 地址窗口，GPU 再把窗口地址映射到显存。NVIDIA 内核 GPU 驱动管理窗口与显存之间的映射。先只追第 17 块的第 65 个字节。若首字节经窗口地址 `w₀` 落到显存位置 `v₀`，这 128 B 又恰好落在同一段线性映射内，那么访问 `w₀ + 64` 就能到达 `v₀ + 64`。注册时要把这段映射保留到相关 DMA 不再使用它为止。
+
+下面把例子推广到多段映射。为区分显存、窗口和第 2.3 节的 MR 起点，分别用 `V_GPU`、`W` 和 `V` 表示显存字节位置的集合、BAR1 的地址范围和 MR 的数值起点。
 
 **沿 HCA 实际访问的方向写映射。** 时刻 $t$，设 $W_t \subseteq W$ 是已映射到所讨论显存的有效窗口地址。网卡的访问到达窗口后，GPU 侧按以下关系定位显存字节。
 
@@ -1658,7 +1807,7 @@ $$
 f_t: W_t \longrightarrow V_{\mathrm{GPU}},\qquad S_t=f_t(W_t)\subseteq V_{\mathrm{GPU}}.
 $$
 
-例如只看一段没有别名的线性映射，窗口地址 $w_0$ 对应显存位置 $v_0$，区间内就有 $f_t(w_0+\delta)=v_0+\delta$。若本次 128 B 都在这段映射内，HCA 从 $w_0+64$ 开始的后半段访问就会抵达 $v_0+64$。反向找窗口地址时，这个例子里的逆映射只定义在已暴露的集合 $S_t$ 上。
+上例在这一小段上满足 `f_t(w₀ + δ) = v₀ + δ`。若该段没有别名，就能从显存位置反查对应窗口地址。对于整个窗口，反查只对已暴露的集合 `S_t` 有意义，且一个显存位置可能有多个窗口地址。
 
 举一个小窗口的例子，假设 BAR1 为 256 MiB，显存为 24 GiB。一次只需把通信涉及的区域映射出来，无法把整块显存一一放进这个小窗口。换一批注册区间，$W_t$ 和 $S_t$ 可以变化，但不能在旧 DMA 仍在使用映射时随意改指向。实际 GPU 的窗口大小可以不同，部分空间还可能由驱动保留或由重叠注册共享。这里不假定全局一一对应。参见 [NVIDIA 对 BAR 大小与占用的说明](https://docs.nvidia.com/cuda/gpudirect-rdma/#displaying-gpu-bar-space)。
 
@@ -1675,9 +1824,13 @@ HCA 向这些地址发出读写事务，GPU 的接口将其导向显存。**BAR1
 
 ### 5.3　两条注册路线，得到同一类可执行描述
 
-**路线 A，nvidia-peermem。** 在支持 PeerDirect 的内核与 RDMA 栈中，应用或库可以对 GPU 分配走相应的 MR 注册入口。识别到该区间由 NVIDIA 内核 GPU 驱动管理后，由 peer-memory 客户端取得并保持 GPU 页的有效性。随后依具体 PCI 设备做 DMA 映射，将返回的 DMA 地址填入 scatter-gather 条目，交给内核网卡驱动配置翻译条目。看 [nv_mem_get_pages](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/570.124.06/kernel-open/nvidia-peermem/nvidia-peermem.c#L397-L465) 和 [nv_dma_map](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/570.124.06/kernel-open/nvidia-peermem/nvidia-peermem.c#L245-L302)。后者的重要信息是传入了实际的 PCI 设备，输出来自 DMA 映射结果。
+第 2.2 节注册主存时，Linux 能从进程地址找到它管理的页。换成显存，知道这 128 B 属于哪次分配、怎样维持映射的是 GPU 驱动。现在网卡驱动缺的是一份清单，逐段列出**这块 HCA 能用的 DMA 起始地址和长度**。下文的 scatter-gather（SG）表就装着这些信息。两条路线的区别在于 RDMA 栈怎样找到显存的管理者、向它取得这份清单。
 
-**路线 B，DMA-BUF。** 内核 GPU 驱动作为导出者，提供一段内存对象的文件描述符。内核 RDMA 子系统与网卡驱动作为导入端，将对象附着到实际访问的设备并取得 DMA 段。下列调用只表达参数关系，省略了设备能力检查、错误处理、对齐和销毁。
+**路线 A，nvidia-peermem。** `nvidia-peermem` 是 NVIDIA 提供的内核模块，负责把 RDMA 栈的显存请求转交给 GPU 驱动。在支持 PeerDirect 的内核与 RDMA 栈中，应用或库可以对 GPU 分配走相应的 MR 注册入口。识别到该区间由 NVIDIA 内核 GPU 驱动管理后，由 peer-memory 客户端取得并保持 GPU 页的有效性。随后依具体 PCI 设备做 DMA 映射，将返回的 DMA 地址填入 scatter-gather 条目，交给内核网卡驱动配置翻译条目。看 [nv_mem_get_pages](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/570.124.06/kernel-open/nvidia-peermem/nvidia-peermem.c#L397-L465) 和 [nv_dma_map](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/570.124.06/kernel-open/nvidia-peermem/nvidia-peermem.c#L245-L302)。后者的重要信息是传入了实际的 PCI 设备，输出来自 DMA 映射结果。
+
+**路线 B，DMA-BUF。** Linux 提供了跨驱动共享缓冲区的通用接口。应用先让 GPU 驱动把分配包装成一个共享对象，拿到指向它的文件描述符 `fd`。把 `fd` 交给 RDMA 栈就指明了「哪块内存」。导入方还要把对象与 HCA 关联（attach），指明「谁来访问」，再为这项关联取得映射（map），才知道「用哪些 DMA 地址」。这三步都引用原来的显存。参见 [Linux DMA-BUF 导出与导入](https://docs.kernel.org/driver-api/dma-buf.html#basic-operation-and-device-dma-access)。
+
+下列调用只表达参数关系，省略了设备能力检查、错误处理、对齐和销毁。
 
 ~~~c
 cuMemGetHandleForAddressRange(&fd, gpu_base, export_len,
@@ -1751,7 +1904,26 @@ sequenceDiagram
 
 ### 6.1　用同一个场景区分几个相似名字
 
-设第 17 个数据块最终送到 B，区别在于程序何时知道这个答案。通信库用 PE（processing element）标识参与者，这里用 B 表示目标 PE。现在比较两类应用。第一类在启动 kernel 之前就知道每个块的地址、长度和目标，只有完成时间未知。第二类要等 GPU 算出路由，才知道该把哪些字节送给谁。
+设 A 处理一批输入，每条输入产生 32 个单精度数，合计 128 B。B 的下一步任务是读取其中一部分结果，逐块计算一个分数。A 和 B 事先约定好接收数组的布局，槽 3 可写。第 17 份结果就是开篇的第 17 个数据块。通信库用 PE（processing element）标识参与者，这里目标 PE 是 B。
+
+一种分工按输入编号预先分派任务，启动 GPU 计算前就知道第 17 块要写 B 的槽 3。另一种分工要根据计算结果选择后续处理者与槽位，运行时才决定这一次恰好也写 B 的槽 3。两次写入的字节和地址可以完全相同，能提前准备的工作却不同。
+
+**这些决定由 GPU 上的谁做？** 在 GPU 上并行执行的函数称为 kernel（核函数）。以一维启动 `route<<<64, 128>>>(...)` 为例，先看程序怎样把 8192 个线程组织起来。
+
+| 层级 | 这次启动包含什么 | 在例子中承担的工作 |
+| --- | --- | --- |
+| grid（网格） | 64 个线程块 | 这一批输入共用一次启动 |
+| block，又称 CTA（cooperative thread array） | 每个 CTA 有 128 个线程 | 一个 CTA 协作处理一份输入，产生一个 128 B 数据块 |
+| warp（线程束） | 每个 CTA 分成 4 个 warp，每个有 32 个线程 | 硬件按 warp 调度指令，线程 0～31 属于第一个 warp |
+| thread（线程）与 lane（束内位置） | 一个 warp 内的 lane 编号为 0～31 | 块内线程 0、32、64、96 都是各自的 lane 0，只有一个是块内线程 0 |
+
+**SM（流式多处理器）是运行这些线程的硬件。** 一个 CTA 驻留在一个 SM 上，一个 SM 可以同时容纳多个 CTA。程序不能从块号推断哪一个先完成。
+
+假设四个 warp 各算出 32 个部分和，放在块内共享内存中。全块同步后，第一个 warp 的第 `i` 个线程把四份第 `i` 项加起来，写到本 CTA 独占、已注册的全局显存 `src[块号][i]`。32 个单精度数就这样落到 HCA 能读取的 128 B 源区。128 个线程都执行最后一道块内屏障 `__syncthreads()`，随后只有 `threadIdx.x == 0` 的线程调用一次单线程通信接口。这样每块发一份结果。若改成每个 warp 的 lane 0 都发同一份，就会发四次。块内屏障也不会让另一个 CTA 等在这里。
+
+这里的「数据块」是应用处理的字节，「线程块」是协作计算的线程集合。二者一一对应只是一种任务划分。参见 [CUDA 线程层级](https://docs.nvidia.com/cuda/archive/12.6.0/cuda-c-programming-guide/index.html#thread-hierarchy)、[warp 与 SM](https://docs.nvidia.com/cuda/archive/12.6.0/cuda-c-programming-guide/index.html#simt-architecture) 和 [PTX 中的 CTA](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#programming-model)。
+
+回到这 64 个 CTA。它们有的只需触发已经准备好的发送，有的要临时指定目的地。下表按这一差别整理后文会用到的名称。
 
 | 名称 | 它提供哪层能力 | 对第二类动态目的地的意义 |
 | --- | --- | --- |
@@ -1793,7 +1965,7 @@ sequenceDiagram
 
 ### 6.3　目标由 GPU 算出，IBRC 仍由 CPU 提交
 
-现在假设目标和偏移由 GPU 临时算出，现有模板无法覆盖。GPU 算得本次应写 B 的槽 3 后，先把「发哪 128 B、发往哪个 PE」写进软件请求环。**GPU 发布给 CPU 的是软件请求。CPU 代理构造硬件 WQE 并写门铃。**
+现在假设目标和偏移由 GPU 临时算出，现有模板无法覆盖。选用非阻塞发起的 put（NBI，nonblocking implicit），发起调用返回后可以继续计算，源区要保留到相应的完成条件满足。GPU 算得本次应写 B 的槽 3 后，先把「发哪 128 B、发往哪个 PE」写进软件请求环。**GPU 发布给 CPU 的是软件请求。CPU 代理构造硬件 WQE 并写门铃。**
 
 ~~~mermaid
 sequenceDiagram
@@ -1811,9 +1983,21 @@ sequenceDiagram
     P-->>G: 按 quiet 等要求返回完成进度
 ~~~
 
-GPU 先在共享环上取得一段位置，写入操作类型、本地地址、远端偏移、长度和 PE 等信息，按协议发布。以 NVSHMEM v3.4.5-0 的普通 DMA 请求为例，软件描述用四个 8 B 单元编码，含用于判定轮次或就绪的标记。网卡不会直接执行它。CPU 代理读出各单元，恢复请求，根据本地和远端注册范围决定是否切片，然后在 IBRC 后端执行 verbs 提交。进度线程轮询完成。当 GPU 调用 `quiet` 等待先前相关操作完成时，还要让代理知道要等到哪个进度，并获得确认。
+**先跟着第 17 块走过两条队列。** 第一条是 GPU 写、CPU 读的软件请求环。GPU 交出本地地址、远端偏移、长度、目标 PE 和操作类型，128 B 载荷留在显存里。第二条是 CPU 通过 provider 写、HCA 读的硬件 SQ。CPU 代理把软件请求还原出来，按注册范围决定是否切片，构造 WR，随后走第 3 节的提交路径。CPU 还要处理完成。GPU 调用 `quiet` 等待相应操作完成时，代理需要知道等待目标并返回确认。**软件请求环上腾出了空间，只能说明代理不再需要原来的请求记录，不能据此改写源数据。**
 
-为什么这样做有时很快？一个 GPU 线程只需把意图放进环。CPU 可在附近的主机缓存中准备描述符，使用成熟的 用户态 provider 和批量机制，GPU 能早些回去计算。为什么它又会卡住？当很多流式多处理器（SM）同时产生小请求，代理的解码、查表、提交与完成处理速率可能先到顶。平均到达率逼近服务率时，排队和尾延迟会放大。代理是否被调度、与 NIC 的 NUMA 距离、请求环位于何处，都会影响结果。
+现在让两个 CTA 各派一个线程发起通信。甲把第 17 块送到 B 的槽 3，乙把第 18 块送到 B 的槽 4。两个目的槽都已获准写入。乙先写完请求，CPU 就能先发乙吗？
+
+看 NVSHMEM v3.4.5-0 的同一软件通道。假设环有足够空间，甲、乙依次原子取到从字节 0 和 32 开始的位置。一条普通 DMA 请求用四个 8 B 单元编码。每个单元都带一个标记，环回到同一位置时标记翻转，让 CPU 能认出这是新一轮写入。
+
+| CPU 观察到的状态 | 代理能做什么 |
+| --- | --- |
+| 乙的四个单元齐了，甲的首单元还没到 | 当前读位置仍指向甲。代理检查这个位置的标记，不能拿乙的请求代替甲 |
+| 甲的首单元到了，偏移 24 的最后一个单元仍是旧标记 | 已能识别操作类型，还不能拿旧单元里的目标 PE 发请求 |
+| 甲的四个单元都经检查，代理已按协议处理甲 | 推进该通道的读位置，接着处理乙 |
+
+所以即使只有一个 CPU 线程往硬件 SQ 写，**多个 GPU 生产者仍会在上游的软件环相遇**。这里由 CPU 按位置核验每个单元。第 7.4 节去掉这个中间环后，同样要防止读取半成品，检查工作会移到提交硬件 SQ 的一侧。参见[代理检查首单元](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/host/proxy/proxy.cpp#L898-L945)和[等待其余单元](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/host/proxy/proxy.cpp#L392-L423)。
+
+只发一条时，GPU 写完请求就能继续计算，CPU 可以利用主机缓存和已有的 provider 批量提交。许多 CTA 同时发小请求时，即便每条请求都已写齐，代理每秒能解码、查表、提交和处理完成的数量仍然有限。到达率逼近服务率时，排队和尾延迟会放大。代理是否被调度、与 NIC 的 NUMA 距离和请求环的位置都会影响结果。
 
 源码沿 [GPU 软件请求](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/pt-to-pt/proxy_device.cuh#L156-L239) → [CPU 解析](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/host/proxy/proxy.cpp#L381-L435) → [IBRC 构造 WR](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/modules/transport/ibrc/ibrc.cpp#L1172-L1243) → [处理 CQ](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/modules/transport/ibrc/ibrc.cpp#L1072-L1108) → [代理确认 quiet](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/host/proxy/proxy.cpp#L746-L794) 阅读。注意代理控制消息经过主机，载荷仍然可以走 GDR。
 
@@ -1839,6 +2023,8 @@ GPU 先在共享环上取得一段位置，写入操作类型、本地地址、�
 
 ### 7.2　从对称指针和 PE 到硬件描述符
 
+第 6.3 节让 CPU 代理根据「B 的槽 3」找出远端地址。现在 GPU 要独立完成这一步。最直接的做法是预先给它一张表，按 PE 和接收数组查地址。若每个 PE 的接收对象都遵循同样的相对布局，就可以只记各个堆的起点，再用本地对象算出偏移。这是下面使用对称堆的理由。只有一个固定接收数组时，直接交换各端的数组起点也能定位槽 3。
+
 沿用第 17 块的 128 B，但把地址示例换成设备侧对称堆。约定槽 3 距本机对称堆起点 `0x1080`。这里特意复用第 2.3 节的偏移数值，基址、内存对象和 key 都已更换。槽号与地址的对应关系来自应用约定。
 
 设每个 PE 按约定在对称堆的相同相对位置分配接收槽。A 的堆基址为 `0x40000000`，B 的为 `0x90000000`。A 传给 put 的对称目的指针为 `0x40001080`，目标 PE 是 B。简化到单一连续堆、相同偏移布局，可写成
@@ -1850,11 +2036,11 @@ remote_va = 0x90000000 + 0x1080     = 0x90001080
 
 A 给出的是自己地址空间里代表该对称对象的指针。运行时知道目标是谁，因而能找到 B 的堆基址、该段对应的 rkey，并按所选网卡查源 lkey。这个算式不要求两边指针数值相同。若跨注册范围，库可能先把一次 put 拆成多个 WQE。第 3 节中「一个 WR 产生一条 WQE」的例子仍成立，只是一个高层调用未必只有一条底层请求。
 
-下面跟踪非阻塞发起（NBI，nonblocking implicit）分支。调用返回后发起线程可以继续计算，但尚未获得复用源区的许可。先追到第 7.5 节的本地回收，再在第 9.4 节对照另一种带信号的阻塞调用。
+继续跟踪第 6.3 节的 NBI 分支。调用返回后发起线程可以继续计算，但尚未获得复用源区的许可。先追到第 7.5 节的本地回收，再在第 9.4 节对照另一种带信号的阻塞调用。
 
 同节点若有直接 peer 映射，某些 NVSHMEM 调用会选 GPU 直接复制。跨节点才沿本文选定的网络路径分派。先看[本地 peer 判断](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/common/nvshmemi_common_device.cuh#L493-L516) 和 [远端 NBI 分派](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/pt-to-pt/transfer_device.cuh#L175-L185)。
 
-[QP 选择](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/pt-to-pt/ibgda_device.cuh#L1853-L1861)会检查是否启用了 RC 以及目标身份。RC 的连接已记录目标，非内联单 SGE 的 [GPU 填 WQE 分支](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/pt-to-pt/ibgda_device.cuh#L637-L705)和 用户态 provider 同样填 CTRL、RADDR、DATA 三段。换成动态连接 DCI 时还要提供目标信息，例如地址向量，段数可变。第 3.1 节的 48 B 描述符算例适用于这里选定的普通 RC 路径。
+[QP 选择](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/pt-to-pt/ibgda_device.cuh#L1853-L1861)会检查是否启用了 RC 以及目标身份。RC 的连接已记录目标，非内联单 SGE 的 [GPU 填 WQE 分支](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/pt-to-pt/ibgda_device.cuh#L637-L705)和用户态 provider 同样填 CTRL、RADDR、DATA 三段。换成动态连接 DCI 时还要提供目标信息，例如地址向量，段数可变。第 3.1 节的 48 B 描述符算例适用于这里选定的普通 RC 路径。
 
 将算出的地址放回第 3.1 节的三段。CTRL 填 A 上连向 B 的本地 QPN、队列位置与 WRITE 命令，RADDR 填 `0x90001080` 和 B 的 rkey，DATA 填 128、A 的源显存地址与 lkey。这里假设两个区间各自落在一个注册范围内。原来 CPU 生成的硬件描述符，现在由 GPU 直接填好。
 
@@ -1887,41 +2073,125 @@ sequenceDiagram
 
 保持普通门铃和非内联，两个方案都要先取描述符、再取源数据。变化在于第一次读从主存移到显存。只有把对照组改成 CPU BlueFlame 推送时，才可能相对于该对照组多出一次取 WQE 的依赖。图里只跟踪一个提交者。再让其他 GPU 线程块也写同一个 SQ，就必须解释网卡如何避开尚未填完的槽。
 
-### 7.4　两个 CTA 抢一条 SQ，为什么原子加还不够
+### 7.4　两个 CTA 共享一条 SQ，为什么原子取号还不够
 
-CTA 是 CUDA 线程块，warp 是通常由 32 个线程组成的执行组。让甲提交第 17 块，乙提交另一块写往不同目标槽的数据。两者共享一条 SQ，各占一个 WQEBB。把回绕索引展开，当前从 100 开始分配。100、101 是 A 的队列位置，与业务块号 17、B 的目标槽号 3 分属不同的编号空间。
+沿用第 6.3 节的两份结果。这次甲、乙的代表线程直接往硬件 SQ 填 WQE。它们都发往 B，假设只有一块网卡，A 到 B 只配一条 RC QP。于是两个线程即使写不同的远端地址，也要使用同一条本地 SQ。配置多条 QP 时，库可以按 CTA、SM 或 warp 编号选择队列，多个生产者仍可能选中同一条。可核对[这个版本的 RC 选择函数](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/pt-to-pt/ibgda_device.cuh#L1815-L1851)。
 
-| 时刻 | CTA 甲 | CTA 乙 | 安全可发布的连续前缀末端（不含该位置） |
+| 谁调用单线程 put | A 要发的业务数据 | B 已授权的目的地 | A 本地 SQ 的逻辑位置 |
 | --- | --- | --- | --- |
-| t0 | 原子预留 100，随后暂时停顿 | 尚未预留 | 100 |
-| t1 | 仍未写完 | 预留 101，先填完 | 100 |
-| t2 | 填好 100，按要求使其可见 | 等待前一段连续就绪 | 可推进到 101，未必立刻敲铃 |
-| t3 | 完成协作 | 101 的就绪已和前缀连接 | 可一次发布到 102 |
+| CTA 甲的线程 0 | 第 17 块，128 B | 槽 3 | 100 |
+| CTA 乙的线程 0 | 第 18 块，128 B | 槽 4 | 101 |
 
-t1 若乙直接把 102 写给设备，设备有权读取 100，而该槽里可能仍是上一次绕环留下的地址。**原子预留解决唯一性，连续就绪解决完整性，内存序解决可见性。** 三件事要同时满足。
+甲、乙各自先做第 6.1 节的块内同步。这样甲的代表线程知道自己的 128 B 已经准备好，仍然不知道乙填 WQE 的进度。这里先假设每条 WRITE 只占一个 64 B 基本块（WQEBB），无切片、无额外指令。**100 和 101 按发送队列的基本块计数**，与数据块编号、接收槽编号各自独立。
 
-[ibgda_submit_requests](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/pt-to-pt/ibgda_device.cuh#L1652-L1696) 的核心是等待 `ready_head` 等于自己预留的起点，再用 CAS 把它连到本段终点。某个 CTA 可能替另一个 CTA 敲门铃，因而原写入者必须先建立必要的可见性。另一个 CTA 事后执行屏障，未必能替它完成这一点。
+#### 7.4.1　先拿到位置，再确认可以写
 
-在原生模式中，可以用以下不变量理解逻辑进度。它省略了正在执行的 MMIO 和计数器回绕。
+假设 SQ 有 128 个基本块。先把环展开，逻辑编号 `k` 落在物理位置 `k mod 128`。甲、乙对同一计数器做原子加一，每次取回加之前的值。甲拿到 100，乙拿到 101，下一次就会分到 102。只要物理位置可用，两人就能并行填写各自的 WQE。
+
+取号只保证编号不同。下一圈的 228 和这一圈的 100 都落在物理位置 100。若网卡还在使用旧指令，新的生产者即使取到了 228 也得等。代码[先取号](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/pt-to-pt/ibgda_device.cuh#L1945-L1970)，再[检查旧位置能否复用](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/pt-to-pt/ibgda_device.cuh#L1715-L1732)。本轮假设 100 和 101 都已可写。
+
+#### 7.4.2　乙先写完，网卡为什么还得等甲
+
+本例网卡按 SQ 顺序取工作。用一个数字表示「这次可以取到哪里」，约定它是**结束位置，不含该位置**。若先前已通知到 100，这次通知到 102，新增的就是 `[100, 102)`，包括甲和乙两条。乙没法用这个数字单独表达「只取 101，跳过 100」。这里的原生 IBGDA 把新末端的低位编码进门铃。第 3.2 节普通 CPU 路径的 8 B 取自 WQE 控制段，两条路径交付连续区间的要求相同，门铃编码各按实现解释。
+
+先看两个数。`resv_head` 是下一个可分配的编号。`ready_head` 是从队首连续准备好的区间末端，也就是第一个还没接上的位置。假设之前的工作均已处理，从 100 开始。
+
+| 发生的事 | `resv_head` | `ready_head` | 现在能向网卡多交哪些指令 |
+| --- | --- | --- | --- |
+| 甲取到 100，填到一半暂停 | 101 | 100 | 无 |
+| 乙取到 101，先填完 | 102 | 100 | 无。100 还缺字段 |
+| 甲填完并按要求发布自己的写入，推进就绪位置 | 102 | 101 | 最多交出 100 |
+| 乙发现前一段已接上，推进就绪位置 | 102 | 102 | 如果尚未敲铃，可一起交出 100 和 101 |
+
+第二行若直接拿 `resv_head = 102` 敲门铃，HCA 可能把甲刚写的新目标地址和上一圈的旧源地址拼成一条请求。甲乙即使从未写过同一个字节，这个错误仍然会发生。
+
+源码怎样把第二行挡住？[ibgda_submit_requests](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/pt-to-pt/ibgda_device.cuh#L1649-L1696) 使用原子比较并交换（CAS）。乙尝试「仅当 `ready_head` 等于我的起点 101 时，才把它改为 102」。读到 100 就保持原值并重试。甲先把 100 推到 101，乙才会成功。若甲长期停顿，已经填好的乙也被堵住，这就是这条共享 SQ 上的队头阻塞。
+
+**还要保证谁能看到这些写入。** 数字按顺序变化，只证明两次更新有先后。若乙最终代甲敲铃，甲写的描述符也必须对网卡可见。跨 CTA 共享时，这个版本要求每个写入者在推进就绪位置前执行规定的内存屏障。乙事后的屏障无法替甲补上这一步。第 6.1 节的块内同步解决的是生产源数据时同一 CTA 内的协作，作用范围也不同。
+
+至此两条 WQE 都可以交给网卡。究竟由谁敲铃、敲几次，还没有决定。
+
+### 7.5　两条 WQE 都准备好了，谁来敲门铃
+
+**先区分两种次序。** 甲必须先把就绪位置从 100 推到 101，乙才能推到 102。但甲推进后可能立刻暂停，乙完全可能先走到写门铃的代码。第 7.4 节保证了前一种次序。后一种次序需要另外处理。
+
+#### 7.5.1　什么时候可以少敲一次
+
+先按第 7.4 节表格中的顺序走一遍。假设合批阈值为 32，甲做判断时乙已取号，后面没人继续取号。甲把就绪位置推到 101，看到已经分配到 102，100 到 101 也没有跨过下一个 32 的倍数 128，于是先不敲铃。乙随后把就绪位置推到 102，追上了分配位置，一次门铃就能交出两条 WRITE。
+
+如果这次只有甲一条呢？甲准备好时，就绪位置和分配位置都是 101。它自己就会尝试敲铃，无须再等 31 条。若新请求源源不断，还可以在越过批次边界或本次提交量达到阈值时尝试发布。三项条件满足任一项即可，见[发布条件](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/pt-to-pt/ibgda_device.cuh#L1682-L1696)。
+
+#### 7.5.2　甲要报 101，乙已经报过 102，怎么办
+
+现在只把合批阈值改为 1，让两人都满足发布条件。`prod_idx` 记录这条 QP 上软件已经选定要提交到哪里，初值为 100。每个线程都有一个局部候选值 `candidate = 本段起点 + 占用的基本块数`。甲算出 `100 + 1 = 101`，乙算出 `101 + 1 = 102`。即使共享的 `ready_head` 后来变成 102，甲手里的候选值仍是 101。下面只看原生 IBGDA，即 GPU 自己写硬件门铃的分支。
+
+| 顺序 | 谁做了什么 | `prod_idx` | 软件向 UAR 发出什么通知 |
+| --- | --- | --- | --- |
+| 1 | 甲已把就绪位置推到 101，拿着候选值 101，在拿锁前暂停 | 100 | 无 |
+| 2 | 乙把就绪位置推到 102，先拿到这条 QP 的提交锁 | 100 | 无 |
+| 3 | 乙将软件记录从 100 提到 102，更新 DBR，写门铃，释放锁 | 102 | 到 102，包含 100 和 101 |
+| 4 | 甲恢复，拿锁，发现自己的 101 小于已记录的 102，直接释放锁 | 102 | 无 |
+
+甲的第 17 块照常发送。**跳过的是甲迟到的那次通知。** 乙通知到 102 时，甲的位置 100 已经包含在内。若甲再写回 101，就会把较旧的位置放到较新的通知之后。
+
+比较大小和加锁各保护什么？分别去掉一项，看看会出什么错。
+
+- **只加锁，拿到锁就写。** 第 4 步仍会发生。锁保证两人轮流写，无法保证拿锁的顺序与候选值的大小一致。
+- **只原子取最大值，随即在锁外写设备。** 换一种停顿位置。甲先把软件记录从 100 改成 101，尚未写 DBR 就暂停。乙把它改成 102 并敲铃。甲回来继续执行先前通过的判断，仍可能写出旧的 101。内存里的计数始终递增，两次设备写却反了。
+
+所以[原生提交函数](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/pt-to-pt/ibgda_device.cuh#L1603-L1627)把判断与设备写放进同一个临界区。下面是跨 CTA 共享时的逻辑，省略类型、地址和字节序。
 
 ~~~text
-已确认可回收的前缀 ≤ 已提交的前缀 ≤ 连续填好的前缀 ≤ 已预留的前缀
-可安全写入的每个逻辑槽位 k 必须满足 k < 已回收前缀末端 + SQ 容量
+拿到本 QP 的提交锁
+old = atomicMax(&prod_idx, candidate)    // 留下较大值，返回更新前的值
+如果 candidate > old
+    按该路径要求定序
+    更新内存中的 DBR
+    再次定序
+    向 UAR 写门铃
+释放提交锁
 ~~~
 
-实际代码分别涉及 `cons_idx`、`prod_idx`、`ready_head`、`resv_head`。CPU 辅助时还要单独记住 CPU 真实敲铃的进度。GPU 发布给代理的索引并不证明 MMIO 已经发生。某个 CTA 卡住，后面的生产者也可能等待，这解释了共享 QP 的队头阻塞。
+`atomicMax` 在这里同时完成比较、更新和取回旧值。要理解上面的竞态，可以假设所有写入者都受同一把锁保护，在锁内比较后决定是否更新。实际代码还要处理其他线程在锁外读取进度时的并发与内存序，不能由这个简化模型推断可以直接换成普通读写。
 
-**拿到编号和能写入物理槽之间还隔了一步。** [预留函数](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/pt-to-pt/ibgda_device.cuh#L1945-L1971)先原子增加 `resv_head`，再[等待旧槽可回收](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/pt-to-pt/ibgda_device.cuh#L1715-L1732)。因此不能把「已取号数量」当作「已经占用的物理槽数量」。假设环有 128 个基本块，编号 228 会绕回编号 100 的位置。即使 228 已经分配，100 未回收时也不能覆盖它。
+这里软件先更新 `prod_idx`，之后才执行 MMIO。即使看到 `prod_idx = 102`，也不能单凭这个读数断言设备已收到通知。锁只覆盖这一段提交工作，甲、乙仍能并行填 WQE。若改为从填第一笔开始就持锁，就更接近第 3.2 节的 CPU 做法，代价是把填不同槽的时间也串行化。
 
-### 7.5　合并门铃、回收完成与锁的代价
+[DBR 和门铃的写法](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/pt-to-pt/ibgda_device.cuh#L1570-L1601)还有两个细节。软件比较展开后的完整计数，设备字段只编码生产位置的低 16 位。这里写往 UAR 的 8 B 包含生产位置和 QPN，变量名虽含 `bf`，这次没有推送完整 WQE。[屏障的具体实现](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/pt-to-pt/ibgda_device.cuh#L186-L219)取决于内存位置和作用域。
 
-在 v3.4.5-0 中，连续就绪的末端追上当前预留末端、跨过批次边界或本批已达到阈值，都可能触发发布。因此即使批阈值配置为 32，孤立请求也不需要等第 32 条才发送。原生分支获取提交锁，单调更新已提交位置，跳过被其他线程覆盖的旧进度，按路径执行屏障、写 DBR、再次定序、写门铃。这里门铃是包含生产位置与 QPN 的 8 B 写入，变量名含 bf 也不能据此断定推送了整个 WQE。
+#### 7.5.3　通知到 102，为什么还不能覆盖 100
 
-[设备端 DBR 和门铃](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/pt-to-pt/ibgda_device.cuh#L1570-L1650) 与 [屏障实现](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/pt-to-pt/ibgda_device.cuh#L186-L219) 值得合起来看。使用何种屏障依内存位置、共享范围和编译路径变化，不能一律写成两次 `__threadfence_system()`。多请求共用门铃也不代表多个 WRITE 自动合并成一条网络消息。
+在上表第 3 步，网卡可能才刚准备读取 100。此时若允许下一圈的 228 写进来，甲的指令就会被覆盖。还需要第四个位置 `cons_idx`，记录软件已根据成功完成确认可以回收的范围。
 
-这一实现启用 [collapsed CQ](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/modules/transport/ibgda/ibgda.cpp#L1176-L1188)，用 CQ 观察累计完成进度。GPU 在需要时读取设备更新的 WQE 计数，处理低位回绕，推进已消费位置。并非每个应用线程都要拿一个完整 `ibv_wc`。队列快满时，即使应用选用 NBI，也可能被迫等待以回收槽。看[完成计数处理](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/pt-to-pt/ibgda_device.cuh#L455-L574)、[单 QP quiet](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/pt-to-pt/ibgda_device.cuh#L1698-L1729) 和 [多 QP 完成与排序](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/pt-to-pt/ibgda_device.cuh#L3419-L3483)。多配 QP 可能减轻抢锁，同时增大遍历、状态和跨队列同步开销。
+| 这条 SQ 上的事件 | 预留 `resv_head` | 连续就绪 `ready_head` | 提交记录 `prod_idx` | 可回收 `cons_idx` |
+| --- | --- | --- | --- | --- |
+| 开始，旧工作全已回收 | 100 | 100 | 100 | 100 |
+| 乙先填完，甲仍未填完 | 102 | 100 | 100 | 100 |
+| 两条均就绪，尚无人提交 | 102 | 102 | 100 | 100 |
+| 乙已敲铃，尚未检查完成 | 102 | 102 | 102 | 100 |
+| 已确认成功完成覆盖 101 | 102 | 102 | 102 | 102 |
 
-回到两个 CTA。假设 100、101 各占一个基本块，只有 101 要求报告完成。两者都就绪后，一次门铃可把进度推到 102。等 GPU 观察到覆盖 101 的成功完成，两个基本块都可回收，下一圈的 228、229 就能复用这两个位置。**这里回收的是 A 的队列空间。** 第 7.2 节发起 NBI 的应用线程要等相应 `quiet` 完成，再把源区交还生产者。B 的目标槽仍要等第 9 节的消费回执。
+这张表记录逻辑时刻的状态。对正常运行的这条原生 SQ，把回绕计数展开后，有 `cons_idx ≤ prod_idx ≤ ready_head ≤ resv_head`。容量为 128 时，位置 `k` 可覆写旧槽的条件是 `k < cons_idx + 128`。倒数第二行代入 `228 < 228`，不成立。最后一行代入 `228 < 230`，228 和 229 都能写了。若只确认到末端 101，在这两个位置里就只能写 228，写 229 还得等。
+
+**门铃次数和完成报告次数分开算。** 这里两个线程分别发起单条普通 RC put，各自都可能在本组末条 WQE 上[请求 CQ 更新](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/pt-to-pt/ibgda_device.cuh#L2170-L2197)。共用一次门铃仍能有两个完成更新。这个版本启用 [collapsed CQ](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/modules/transport/ibgda/ibgda.cpp#L1176-L1188)，软件可以从最新进度判断先前的工作是否完成。若首次检查就读到了覆盖 101 的成功进度，仍可一次回收两个位置，无需逐条取回两个 `ibv_wc`。
+
+[轮询代码](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/pt-to-pt/ibgda_device.cuh#L455-L574)把设备报告的 WQE 编号换算成不含末端的进度，并处理低位回绕。例如本轮报告 101，对应的末端就是 102。队列快满时，即便发起的是 NBI，下一次取槽也可能等在这里。[单 QP quiet](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/pt-to-pt/ibgda_device.cuh#L1698-L1713)则取当时的 `ready_head` 作为等待目标，再查完成。
+
+**若甲没敲铃就调用 `quiet`，谁让它等到完成？** 回到阈值 32 的例子。假设甲读到 `ready_head = 101`，此时 `prod_idx = 100`，乙已经取号但还没接上。甲等的是覆盖位置 100 的完成。[这段轮询](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/pt-to-pt/ibgda_device.cuh#L505-L514)会先等提交进度赶上目标，再检查设备完成计数。按这个时序，乙必须继续推进到 102 并敲铃，甲才有机会等到自己的完成。乙迟迟不推进，甲也可能卡住。
+
+回到上表，`cons_idx = 102` 只说明 A 已回收这段 SQ 空间。第 7.2 节的应用要复用 NBI 源区，仍需完成相应的 `quiet` 并同步复用者。要再次写 B 的槽 3，还得等第 9 节的消费回执。
+
+#### 7.5.4　换成 CPU 代理，哪些问题还在
+
+把甲、乙想成任意两个生产者。共享有界环时，先问谁分配位置、谁确认旧位置能复用。再问谁检查新内容完整可见、谁按正确次序通知消费者。最后问消费者用什么证据归还空间。下面每一行都可以拿「甲慢、乙快」来检验。
+
+| 路径 | 甲、乙在哪里相遇 | 谁防止半成品被消费 | 谁通知 HCA |
+| --- | --- | --- | --- |
+| 第 3.2 节，两个 CPU 线程共享 SQ | 硬件 SQ | 普通 mlx5 provider 用 SQ 锁把填队列到提交串起来 | 当前持锁的 CPU 线程 |
+| 第 6.3 节，IBRC 单代理写这条 SQ | GPU 到 CPU 的软件环 | CPU 按读位置检查本轮标记，恢复完整请求后才填硬件 SQ | CPU 经 provider 提交 |
+| 第 7.4～7.5 节，原生 IBGDA | GPU 直接写硬件 SQ | GPU 各自填槽，按连续前缀发布，再串行处理门铃 | 取得提交锁且带来新进度的 GPU 线程 |
+| 第 7.6 节，CPU 辅助 IBGDA | GPU 仍共享硬件 SQ，另有共享进度值 | GPU 仍要排除空缺，再把递增的末端交给 CPU | CPU 只对新的进度敲铃 |
+
+如果单个代理独占硬件 SQ，这一层没有两名提交者争着敲铃，但上游可能有许多生产者。若多个代理共写同一条 SQ，又要在这一层协调。也可以把甲、乙分到不同 QP，减少彼此等待，代价是维护更多队列和完成状态，跨队列需要的顺序也要另外保证。可对照[多 QP 的完成与排序处理](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/pt-to-pt/ibgda_device.cuh#L3419-L3483)。
 
 ### 7.6　CPU 辅助的 IBGDA 到底还剩多少 CPU 工作
 
@@ -1942,6 +2212,8 @@ sequenceDiagram
 ~~~
 
 查看 [GPU 发布索引](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/pt-to-pt/ibgda_device.cuh#L1630-L1648) 和 [CPU progress 循环](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/modules/transport/ibgda/ibgda.cpp#L429-L492)。CPU 在这里按队列检查递增位置，更新 DBR，执行 release fence，再写 UAR。它不必重新解析每个远端地址，也不必再次生成数据段。
+
+再让甲的 101 晚到。第 7.5 节原生分支在锁内直接写设备，这个分支改为让 GPU 先对 `prod_idx` 取原子最大值，有新进度时再用 `atomicMax_system` 更新 CPU 也能观察的共享位置。如果甲通过了第一处判断却停在第二处更新前，乙已经把共享位置推到 102，甲再尝试写 101 也会留下 102。CPU 每次把读数和上次已经敲过的进度比较。若从 100 直接读到 102，就只敲一次。若先读到 101 并敲铃，稍后才读到 102，就敲两次。共享位置已经是 102 时，CPU 可能还没轮询到它。
 
 | v3.4.5-0 的 handler | GPU 发布到何处 | 谁实际写 UAR | 一个可观察差别 |
 | --- | --- | --- | --- |
@@ -1975,7 +2247,9 @@ poll_cq_at(send_cq, completion_target)    // 等到覆盖本次工作的进度
 
 对照第 7.4 节，`reserve_wq_slots` 对应取号和等待可用，`wqe_prepare_write` 对应填槽，`submit` 承担发布。仅凭最后这个函数名还不能判断 GPU 是否亲自写了 UAR。要继续看它选择的门铃处理方式（handler）。
 
-在 warp 协作模式中，每个 lane 可填不同槽，由一个 lane 统一提交。需要遵守参与范围和同步约定，不能随手用 `if (lane == 0)` 包住要求整个 warp 参与的接口。也不要在同一队列上任意穿插自行维护索引的低层路径与代管索引的高层路径。
+第 6.1 节由一个 CTA 产出一份结果。这里换一个任务，一个完整 warp 已经有 32 份独立数据要发。假设所选低层接口允许这样分工，每条描述符占一个基本块，代表线程一次为 32 条请求保留 `[100,132)`。lane 0 填 100，lane 1 填 101，依次到 lane 31 填 131。沿用深度 128，最后四条回绕到物理位置 0～3。若 lane 0 先填好就直接提交 132，lane 31 还没写完，就重现了第 7.4 节的空缺。先按接口要求让所有参与者完成写入、同步并保证可见，再由约定的代表提交整段。假设之前的位置都已连续就绪，这 32 条请求只用一次通知。若另一个 warp 负责的 99 还没填完，本 warp 内同步再多次也不能越过它直接报 132。
+
+**调用接口的线程范围要看接口约定。** 要求整个 warp 参与的调用由全体相应线程进入，即使库内部最后只选一个 lane 写门铃。只有允许单线程调用的那一步才能由代表单独执行。也不要在同一队列上任意混用库代管索引和调用者自行维护索引的路径。
 
 [DOCA 3.6.1 API 参考](https://networking-docs.nvidia.com/doca/archive/3-6-1/gpunetio-api-reference)给出一个重要硬件例外。普通 GPU SM 模式直接敲门铃，CPU proxy 模式需要 CPU 持续调用 `doca_gpu_verbs_cpu_proxy_progress`，该版 GPU BlueFlame 路径标为实验性。ConnectX-8 在探测到 Reliable Doorbell 支持、创建 QP 时启用对应属性并选择 `GPU_SM_NO_DBR` 后，可以跳过发送侧 QP DBR 更新。省去一条进度写并没有取消发布顺序，也不意味着 CQ 的所有记录都不再需要。
 
@@ -2048,7 +2322,9 @@ flowchart TD
 
 [NVIDIA 的同步说明](https://docs.nvidia.com/cuda/gpudirect-rdma/#synchronization-and-memory-ordering)指出，和外部 DMA 并发运行的 GPU 工作可能看到旧值、局部更新或乱序。把这一现象完全归结为「某一级 L2 没有被刷掉」过于具体。应用真正能依赖的是设备、映射、顺序域、同步 API 及其作用域的组合。
 
-**在已获得有效到达证据之后**，以 CUDA Driver API 为例，在拥有目标数据的 context 上执行下列判断。表的前两行用于选择范围，后三行用于判断是否需要显式 flush。槽 3 只有所属上下文中的消费者，走第一行，再看设备返回的能力。
+先跟 B 的 CPU 走一遍。假设它已核验槽 3 第 1 代的接收完成，平台也满足第 9.2 节的放置顺序。接下来只有拥有这块显存的 CUDA 上下文要读。若设备的原生顺序已覆盖这个范围，就可以提交新的消费 kernel。若没有覆盖，但支持主机端 flush，就要先在正确的上下文中执行 flush 并确认成功。假如一开始还没有到达证据，提前执行 flush 不能替代等待第 1 代。
+
+把这个判断推广到不同的读取者，先用表中前两行确定范围，再用后三行选择动作。
 
 | 条件 | 行动 |
 | --- | --- |
@@ -2068,10 +2344,12 @@ flowchart TD
 
 现在保留第 7.3 节的原生 IBGDA 提交方式，把第 7.2 节的普通 NBI put 换成阻塞式 `nvshmem_putmem_signal`。A 以调用返回判断源区能否复用，B 则在常驻 kernel 中等待配套的信号。这里没有第 9.2 节的立即数，也不走 CPU 核验接收 WC 后启动新 kernel 的流程。在槽 3 的对称数据区 `dst` 之外，再分配两个独立、对齐且互不重叠的 64 位对称信号。B 本地的 `ready` 表示已交付的代次，A 本地的 `credit` 表示 B 已读完的代次。两者初值为 0，初始槽为空。每端各用一个一维 CTA 负责这个槽，从 `e = 1` 开始，代次不回绕。
 
-下面是两个常驻 CTA 各自循环中的一轮。假设启动方式满足所用 NVSHMEM 同步接口的要求，两个 CTA 均可取得执行进度。反向回执用 [NVSHMEM 的信号更新操作](https://docs.nvidia.com/nvshmem/api/latest/gen/api/signal.html)。省略初始化、异常和最终退出时的资源清理。
+注意这里的两个 CTA 分别在 A 和 B 上。第 7.4 节的甲、乙都在 A 上，竞争同一条 SQ。这里 A 和 B 各用一个 CTA，通过远端信号交接一个数据槽。每个 CTA 内只有块内线程 0 执行下列单线程通信调用，其余线程也要参加块内屏障。以 B 为例，第一道屏障让其他线程等线程 0 确认数据已交付，第二道让线程 0 等全体读完才归还槽位。两端之间靠 `ready` 和 `credit` 传递进度，`__syncthreads()` 只约束本块。
+
+令 `e = 1` 对应第 17 块，`n = 128` 表示字节数。B 的 `ready` 按应用代次计数，A 的 `ready_head` 按 SQ 基本块计数，看到其中一个不能推出另一个的值。下面两段代码分别在 A、B 的常驻 kernel 中并发执行，各展示循环中的一轮。假设启动方式满足所用 NVSHMEM 同步接口的要求，两个 CTA 均可取得执行进度。反向回执用 [NVSHMEM 的信号更新操作](https://docs.nvidia.com/nvshmem/api/latest/gen/api/signal.html)。省略初始化、异常和最终退出时的资源清理。
 
 ~~~cpp
-// A 的生产 CTA。上一代已经读完，才允许再次使用同一目标槽。
+// A 端生产 CTA。先等上一代读完，再生产本代数据。
 if (threadIdx.x == 0) {
     nvshmem_signal_wait_until(credit, NVSHMEM_CMP_EQ, e - 1);
 }
@@ -2082,8 +2360,12 @@ if (threadIdx.x == 0) {
     nvshmem_putmem_signal(dst, src, n, ready, e, NVSHMEM_SIGNAL_SET, pe_B);
 }
 __syncthreads();  // blocking put 已返回，其他生产线程也可复用源
+~~~
 
-// B 的消费 CTA
+B 的消费 CTA 可以先进入等待。它只在收到本代信号后开始读数据。
+
+~~~cpp
+// B 端消费 CTA
 if (threadIdx.x == 0) {
     nvshmem_signal_wait_until(ready, NVSHMEM_CMP_EQ, e);
 }
@@ -2098,7 +2380,7 @@ __syncthreads();
 
 **手推前两代。** 第一轮 A 等 `credit == 0`，初始值正好满足。全 CTA 生产完成并同步后，线程 0 发出带信号的 put。B 的线程 0 等到 `ready == 1`，再让全 CTA 越过屏障读取。B 全体读完后才更新 A 的 `credit = 1`。于是 A 的第二轮能够通过 `credit == 1` 的等待。即使 A 在第一轮早已从 put 返回，B 尚未归还第 1 代时，第 2 代也不会覆盖槽 3。
 
-示例为了便于验证，在开始生产下一块前就等 credit。若本地另有空闲源缓冲，可以把下一块的计算提前，只在即将覆盖同一个远端槽之前等待。若完全删掉回执，A 可能在 B 检查前就把 `ready` 从 `e` 推进到 `e + 1`，B 会一直等不到 `ready == e`。改等 `ready >= e` 能越过等待，却找不回已经被覆盖的字节。
+示例为了便于验证，在开始生产下一块前就等 credit。上一轮阻塞式 put 已返回且全块已同步时，A 就可以用同一块 `src` 提前生产下一份结果，只需在再次写入 B 的槽 3 之前等到回执。若完全删掉回执，A 可能在 B 检查前就把 `ready` 从 `e` 推进到 `e + 1`，B 会一直等不到 `ready == e`。改等 `ready >= e` 能越过等待，却找不回已经被覆盖的字节。
 
 [put-with-signal 契约](https://docs.nvidia.com/nvshmem/api/latest/gen/api/signal.html)保证观察到该信号更新能证明**这一操作配套的目的数据**已经交付。先前独立 put 不自动囊括在内。v3.4.5-0 的一个 [IBGDA 快路径](https://github.com/NVIDIA/nvshmem/blob/v3.4.5-0/src/include/non_abi/device/pt-to-pt/ibgda_device.cuh#L3107-L3186)依次准备 RDMA WRITE 和更新信号的原子 WQE，必要时补 NOP 形成完成点。信号在目标内存中，和写入接收 CQE 的 32 位 immediate 属于不同协议。即使只调用一次函数，也未必只消耗一个 WQEBB。
 
@@ -2279,11 +2561,13 @@ B有效 ≤ min(Bsrc, Bnet, Bdst, n × R, n × W / T)
 
 ### 12.4　绕开代理，小消息更容易填满链路吗
 
-[NVIDIA，2022，NVSHMEM 与 GPUDirect Async，图 3～5](https://developer.nvidia.com/blog/improving-network-performance-of-hpc-systems-using-nvidia-magnum-io-nvshmem-and-gpudirect-async/)。测试环境为四台 DGX-A100，ConnectX-6、200 Gb/s IB、Quantum HDR。点对点带宽实验用不同节点的两个 PE，按 CTA 分配 QP。
+[NVIDIA，2022，NVSHMEM 与 GPUDirect Async，图 3～5](https://developer.nvidia.com/blog/improving-network-performance-of-hpc-systems-using-nvidia-magnum-io-nvshmem-and-gpudirect-async/)。测试环境为四台 DGX-A100，ConnectX-6、200 Gb/s IB、Quantum HDR。点对点带宽实验用不同节点的两个 PE，按 CTA 分配 QP。这里增加 CTA 会改变可用的并行队列资源。第 7.4 节则固定一条 SQ 让多个 CTA 共享，不能用下面的数字直接估算那把提交锁的成本。
 
 - `shmem_put_bw` 每 CTA 一个通信线程。IBRC 在至少 4 个 CTA、16 KiB 时能达到峰值，IBGDA 在 64 个 CTA、2 KiB 时即可达到峰值。小于 1 KiB 的 block put 吞吐最高相差 9.5 倍。这是各自扩展并发的结果。
 
 - `shmem_p_bw` 换成每 CTA 1024 个线程，每次提交 8 B 标量。IBRC 约 1.7 MOPS，IBGDA 未合并时最高约 180 MOPS。满足 warp 内连续地址等合并条件后，逻辑操作率可接近 2000 MOPS。多个逻辑操作共用网络请求，不能将它解读为网卡每秒处理 20 亿条独立 WRITE。
+
+**用同样的 256 B 算两种合并。** 假设一个 warp 的 32 个线程各写 8 B。若各自生成一条 WRITE，共用一次门铃，就有 32 次逻辑写、32 条 WRITE、1 次门铃。若目的地和地址布局等条件允许库把相邻写入合成一条 256 B WRITE，且这批单独敲铃，就有 32 次逻辑写、1 条 WRITE、1 次门铃。因此 2000 MOPS 的 8 B 逻辑写对应约 16 GB/s 的载荷。只有假设每次都恰好 32 合 1，才可换算成约 62.5 M 条 WRITE/s。后一个数字是算例，实际合并宽度要看实现。把计数代入第 11.2 节的公式时，第一种方案的每请求字节数是 8，第二种是 256，速率 R 都要按每秒的网络请求数算。
 
 这组实验支持「代理提交率可能限制小包吞吐」的预测。合并多个 WQE 的门铃减少的是通知次数，合并连续标量写还改变了每条网络请求承载的字节数。两者对第 11.2 节公式中的 R 和 n 有不同影响。实验没有回答每条消息都要等对端回复时谁更快。
 
@@ -2329,6 +2613,8 @@ B有效 ≤ min(Bsrc, Bnet, Bdst, n × R, n × W / T)
 **第一轮，分开测网卡访问和应用搬运。** 固定双机、NIC、端口、CPU 亲和性、路径 MTU 和 CPU 提交。先用预先填好的缓冲区，分别把 H2RH 与 D2RH、H2RH 与 H2RD 对比，再测 D2RD，观察两端叠加的效果。随后固定两端 GPU 生产和消费，比较双端暂存与直接 D2RD，从同一生产完成事件量到 B 可读。前一组测网卡读写，后一组包含拷贝和必要的同步。尽可能统一非内联、单 SGE、CQ moderation、队列深度、消息尺寸和在途数。先验证注册和远端正确性，再比较 8 B、128 B、512 B、2 KiB、10 KiB、16 KiB、1 MiB。检查 [perftest](https://github.com/linux-rdma/perftest) 所用版本、编译时 CUDA 支持和接收端配置，不能仅凭命令名称判断两端缓冲类型。
 
 **第二轮，比较提交路径。** 保持直接 D2RD 和相同的数据交付要求。比较 CPU verbs、IBRC、IBGDA 直接门铃、可用时的辅助门铃及 GPUNetIO。先做单线程、单在途、每次完成等待，再逐步增加在途、CTA、QP，每次扫描只调一个参数，其余固定。若系统不支持某种模式，将该格记为不可用，禁止把自动回退后的结果贴上原生标签。逐请求 quiet 和批量 quiet 分开报告。跨库比较先给出整条路径的差异，不能直接归给某个门铃动作。
+
+要验证第 7.4～7.5 节，先固定一条 QP、每个 CTA 只用一个通信线程，给每个请求不同的远端槽。先比较一个和多个 CTA，再固定 CTA 数调整批阈值。若能插桩，分别记录取号到可写、填好到接上连续前缀、等提交锁、等回收的时间，以及实际门铃次数。若减少门铃后吞吐仍无变化，先查生产者是否在等前一段就绪或等旧槽回收。IBRC 对照组另测软件环占用与代理处理率。单凭总耗时无法分辨这几种等待。
 
 接着按第 12.6 节前三问的顺序做配对。硬件或软件不支持时保留空项，不把不同系统的差值算作某个动作的成本。
 
